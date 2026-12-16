@@ -1,0 +1,993 @@
+"""Everything the window asks Python for. Methods are called from JavaScript.
+
+Money leaves Python as strings (exact Decimal text); the page only formats it.
+"""
+from __future__ import annotations
+
+import re
+import sys
+import threading
+import traceback
+from collections import Counter, defaultdict
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+from ..bank import BankTxn
+from ..coverage import parse_unavailable, periods, unavailable_reason
+from ..evidence import Explainer
+from ..ledger import LedgerEntry, load_ledger
+from ..crosscheck import run_checks
+from .. import desktop
+from ..desktop import copy_text, open_path
+from ..recon import (BANK_ONLY_KINDS, MERCHANT_PERSONAL, Match, fund_position, gap_breakdown, holder_summary,
+                     member_summary, monthly_summary)
+from ..report import export
+from ..store import Workspace
+
+ZERO = Decimal("0")
+
+# gap_breakdown label -> (plain title, plain explanation, list to open)
+GAP_TEXT = {
+    "Account holder's own money put in": (
+        "Account holder's own money put in",
+        "Deposits you marked as the account holder's personal money, or sent from the holder's own name.", "personal"),
+    "Account holder's own money taken out": (
+        "Account holder's own money taken out",
+        "Withdrawals and transfers you marked as the account holder's personal money.", "personal"),
+    MERCHANT_PERSONAL: (
+        "Account holder's card and shop payments",
+        "'Payment to Merchant' debits, counted as the account holder's own spending. You can turn this off on this page.",
+        "personal"),
+    "Bank lines with no sheet row (net in − out)": (
+        "Bank money not recorded in the sheet",
+        "Transfers in or out of the account that nobody logged in the sheet.", "bank"),
+    "Sheet rows with no bank line (reverses their net)": (
+        "Sheet entries the bank doesn't show",
+        "Entries logged in the sheet with no matching bank transaction, e.g. cash payments or typos.", "sheet"),
+    "'Payment to Merchant' debits (not in sheet)": (
+        "Shop payments from the account",
+        "'Payment to Merchant' debits. These are never in the sheet.", "charges"),
+    "InstaPay fees, reloads, interest & tax (net)": (
+        "Bank fees, phone reloads, interest and tax",
+        "Charged or paid by the bank itself.", "charges"),
+    "Pass-through pairs (in vs out)": (
+        "Money in and straight back out",
+        "Came in and was sent out again within 2 days. It nets to almost zero.", "passthrough"),
+    "Matched items: amount differences (e.g. less ₱10 fee)": (
+        "Small differences on matched items",
+        "Usually the ₱10 transfer fee taken out of a payout.", "matched"),
+    "Matched to sheet rows dated outside the statements": (
+        "Matched to sheet entries just outside the statement dates",
+        "The bank line is inside a statement but the sheet date is just before or after it.", "matched"),
+    "Items you marked as ignored (bank − sheet)": (
+        "Items you set aside",
+        "Things you dismissed with a reason, like cash paid to an admin.", "dismissed"),
+    "Bank movement between statements (no statement for those dates)": (
+        "Bank movement on dates with no statement",
+        "The balance changed between two statements, so a statement is missing.", "files"),
+    "Unexplained remainder": (
+        "Not explained",
+        "This should always be zero. If it isn't, a statement may have been read wrongly.", ""),
+}
+
+STATUS_TEXT = {
+    "matched": "Matched", "linked": "Matched by you", "suggested": "Possible match",
+    "unmatched-bank": "Not in sheet", "unmatched-sheet": "Not found in bank",
+    "ignored": "Set aside", "pass-through": "In and straight out",
+    "bank charge": "Bank charge", "no statement": "No statement yet",
+    "unavailable": "No statement from BPI", "transfer charges": "Fee row",
+    "personal": "Account holder's own",
+}
+
+KIND_TEXT = {
+    "fee": "InstaPay transfer fee", "interest": "Interest earned", "tax": "Tax withheld on interest",
+    "merchant": "Shop payment (Payment to Merchant)", "phone_reload": "Phone reload",
+    "interbank_in": "Transfer in from another bank", "remittance_in": "Remittance in",
+    "transfer_out": "Transfer out to another bank", "fund_in": "BPI transfer in",
+    "fund_out": "BPI transfer out", "payroll_in": "Payroll credit", "atm_deposit": "Cash deposit at ATM",
+}
+
+
+def money(x) -> str:
+    return f"{Decimal(x):.2f}"
+
+
+def iso(d) -> str:
+    return d.isoformat() if isinstance(d, date) else ""
+
+
+class Api:
+    def __init__(self, ws: Workspace):
+        self._ws = ws
+        self._r = None
+        self._window = None
+        self._lock = threading.RLock()
+        self._error = ""
+
+    # ------------------------------------------------------------------ helpers
+    def _safe(fn):  # noqa: N805 – decorator
+        def wrap(self, *a, **k):
+            with self._lock:
+                try:
+                    return fn(self, *a, **k)
+                except Exception as e:  # noqa: BLE001
+                    traceback.print_exc()
+                    return {"error": str(e)}
+        wrap.__name__ = fn.__name__
+        return wrap
+
+    def _ensure(self):
+        if self._r is None:
+            self._run()
+        return self._r
+
+    def _run(self):
+        self._r = None
+        has_st, has_wb = self._ws.has_files()
+        if not (has_st and has_wb):
+            return None
+        self._r = self._ws.run()
+        r = self._r
+        self._mb = r.match_for_bank()
+        self._ml = r.match_for_ledger()
+        self._sugg_b = {b.id: m for m in r.suggestions for b in m.bank}
+        self._sugg_l = {l.id: m for m in r.suggestions for l in m.ledger}
+        self._pass_b = {b.id: m for m in r.passthrough for b in m.bank}
+        self._bmap = {b.id: b for b in r.bank_all}
+        self._lmap = {l.id: l for l in r.ledger_all}
+        self._scope_ids = {l.id for l in r.ledger_scope}
+        self._unav = parse_unavailable(self._ws.state.unavailable)
+        self._ex = Explainer(r)
+        self._ev = {}
+        return r
+
+    def _evidence(self, m: Match):
+        key = id(m)
+        if key not in self._ev:
+            self._ev[key] = self._ex.evidence(m)
+        return self._ev[key]
+
+    def _status_bank(self, b: BankTxn) -> str:
+        r = self._r
+        if b.id in r.ignored_bank:
+            return "ignored"
+        if b.id in self._mb:
+            return "linked" if self._mb[b.id].method == "manual" else "matched"
+        if b.kind == "merchant" and r.settings.merchant_is_personal:
+            return "personal"
+        if b.kind in BANK_ONLY_KINDS:
+            return "bank charge"
+        if b.id in r.personal_reasons:
+            return "personal"
+        if b.id in self._pass_b:
+            return "pass-through"
+        if b.id in self._sugg_b:
+            return "suggested"
+        return "unmatched-bank"
+
+    def _status_sheet(self, l: LedgerEntry) -> str:
+        r = self._r
+        if l.id in r.ignored_ledger:
+            return "ignored"
+        if l.id in self._ml:
+            return "linked" if self._ml[l.id].method == "manual" else "matched"
+        if l.type.lower() == "transfer charges":
+            return "transfer charges"
+        if l.id not in self._scope_ids:
+            return "unavailable" if unavailable_reason(l.date, self._unav) else "no statement"
+        if l.id in self._sugg_l:
+            return "suggested"
+        return "unmatched-sheet"
+
+    def _bank_dict(self, b: BankTxn, with_match=True) -> dict:
+        st = self._status_bank(b)
+        d = {
+            "id": b.id, "side": "bank", "date": iso(b.date), "dir": b.direction,
+            "amount": money(b.amount), "name": b.counterparty,
+            "what": KIND_TEXT.get(b.kind) or b.description.title(),
+            "details": b.details, "bankText": b.description, "status": st, "statusText": STATUS_TEXT[st],
+            "kind": b.kind, "members": self._bank_members(b),
+            "note": self._ws.state.notes.get(b.id, ""),
+            "reason": self._r.ignored_bank.get(b.id, "") or self._r.personal_reasons.get(b.id, "") or (
+                "card/shop payment, counted as the holder's spending" if st == "personal" else ""),
+            "personalByYou": b.id in self._ws.state.personal_bank,
+            "statement": b.statement,
+            "ref": {"file": b.statement, "page": b.page, "line": b.raw, "balance": money(b.balance),
+                    "text": f"BPI statement {b.statement}, page {b.page}: {iso(b.date)} "
+                            f"{'credit' if b.direction == 'in' else 'debit'} {money(b.amount)}, "
+                            f"balance after {money(b.balance)} – “{b.raw}”"},
+        }
+        if with_match and b.id in self._mb:
+            d["partners"] = [self._sheet_dict(l, False) for l in self._mb[b.id].ledger]
+            d["matchWhy"] = self._mb[b.id].reason
+        return d
+
+    def _bank_members(self, b: BankTxn) -> list[str]:
+        mem = set()
+        if b.counterparty:
+            al = self._r.aliases.get(b.counterparty.upper()) or self._r.learned_aliases.get(b.counterparty.upper())
+            if al:
+                mem.add(al)
+        for m in (self._mb.get(b.id), self._sugg_b.get(b.id)):
+            if m:
+                mem.update(l.member for l in m.ledger if l.member)
+        return sorted(mem)
+
+    def _sheet_dict(self, l: LedgerEntry, with_match=True) -> dict:
+        st = self._status_sheet(l)
+        d = {
+            "id": l.id, "side": "sheet", "row": l.row, "date": iso(l.date), "dateRaw": l.date_raw,
+            "dir": l.direction, "amount": money(l.amount), "name": l.member,
+            "what": l.type, "admin": l.admin, "sheetNote": l.note,
+            "status": st, "statusText": STATUS_TEXT[st], "members": [l.member] if l.member else [],
+            "note": self._ws.state.notes.get(l.id, ""),
+            "reason": self._r.ignored_ledger.get(l.id, "") or (
+                unavailable_reason(l.date, self._unav) if st == "unavailable" else ""),
+            "ref": {"sheet": self._ws.sheet, "row": l.row, "checked": l.checked,
+                    "text": f"{self._ws.workbook_path().name}, sheet {self._ws.sheet}, row {l.row} (cells A{l.row}:J{l.row}): "
+                            f"{l.date_raw or iso(l.date)} · {l.type} · {l.member} · "
+                            f"{'deposit' if l.direction == 'in' else 'withdrawal'} {money(l.amount)}"
+                            f"{' · logged by ' + l.admin if l.admin else ''}"
+                            f"{' · checked ✓' if l.checked else ''}"},
+        }
+        if with_match and l.id in self._ml:
+            d["partners"] = [self._bank_dict(b, False) for b in self._ml[l.id].bank]
+            d["matchWhy"] = self._ml[l.id].reason
+        return d
+
+    def _match_dict(self, m: Match, n: int = 0) -> dict:
+        ev = self._evidence(m)
+        return {"n": n, "bank": [self._bank_dict(b, False) for b in m.bank],
+                "sheet": [self._sheet_dict(l, False) for l in m.ledger],
+                "why": m.reason or m.method, "method": m.method, "note": m.note,
+                "diff": money(m.diff), "confidence": ev.confidence, "label": ev.label,
+                "checks": [{"level": c.level, "text": c.text} for c in ev.checks]}
+
+    # ------------------------------------------------------------------ files
+    @_safe
+    def files(self) -> dict:
+        infos = self._ws.statement_infos()
+        has_st, has_wb = self._ws.has_files()
+        wb = None
+        rows = []
+        if has_wb:
+            p = self._ws.workbook_path()
+            try:
+                rows = load_ledger(p, self._ws.sheet)
+                dated = [l.date for l in rows if l.date]
+                wb = {"name": p.name, "rows": len(rows),
+                      "first": iso(min(dated)) if dated else "", "last": iso(max(dated)) if dated else ""}
+            except Exception as e:  # noqa: BLE001
+                wb = {"name": p.name, "error": str(e)}
+        sts = [st for _, st, _ in infos if st]
+        stmts = []
+        for p, st, err in infos:
+            if st is None:
+                stmts.append({"file": p.name, "error": err})
+            else:
+                stmts.append({"file": p.name, "start": iso(st.period_start), "end": iso(st.period_end),
+                              "label": st.label, "account": st.account, "lines": len(st.txns),
+                              "problems": st.problems})
+        stmts.sort(key=lambda x: x.get("start", ""))
+        accounts = sorted({s.account for s in sts if s.account})
+        pers = periods(sts, rows, self._ws.state.unavailable)
+        return {
+            "folder": str(self._ws.folder), "sheet": self._ws.sheet,
+            "statements": stmts, "workbook": wb, "accounts": accounts,
+            "periods": [{"start": iso(p.start), "end": iso(p.end), "status": p.status,
+                         "reason": p.reason, "rows": len(p.rows),
+                         "in": money(p.sheet_in), "out": money(p.sheet_out)} for p in pers],
+            "unavailable": self._ws.state.unavailable,
+            "ready": bool(sts) and bool(wb) and "error" not in (wb or {}),
+            "platform": sys.platform,
+            "homeNote": desktop.HOME_NOTE,
+        }
+
+    def _dialog(self, multiple: bool, types: tuple[str, ...]):
+        import webview
+        if not self._window:
+            return []
+        res = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=multiple,
+                                             file_types=types)
+        return list(res or [])
+
+    def pick_statements(self) -> dict:
+        paths = self._dialog(True, ("BPI statements (*.pdf;*.PDF)",))
+        return self.add_files(paths)
+
+    def pick_workbook(self) -> dict:
+        paths = self._dialog(False, ("Excel workbook (*.xlsx;*.xlsm)",))
+        return self.add_files(paths)
+
+    @_safe
+    def add_files(self, paths: list[str]) -> dict:
+        msgs = []
+        for x in paths or []:
+            suf = Path(x).suffix.lower()
+            if suf in (".xlsx", ".xlsm"):
+                ok, m = self._ws.set_workbook(x)
+            elif suf == ".pdf":
+                ok, m = self._ws.add_statement(x)
+            else:
+                ok, m = False, f"{Path(x).name}: not a PDF or Excel file, so it was skipped"
+            msgs.append({"ok": ok, "text": m})
+        if paths:
+            self._r = None
+        return {"messages": msgs}
+
+    @_safe
+    def remove_statement(self, name: str) -> dict:
+        self._ws.remove_statement(name)
+        self._r = None
+        return {"messages": [{"ok": True, "text": f"Removed {name}. A copy is kept in the workspace's old/ folder."}]}
+
+    @_safe
+    def mark_unavailable(self, start: str, end: str, reason: str) -> dict:
+        self._ws.mark_unavailable(start, end, reason)
+        self._r = None
+        return {"ok": True}
+
+    @_safe
+    def unmark_unavailable(self, start: str, end: str) -> dict:
+        self._ws.unmark_unavailable(start, end)
+        self._r = None
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ start over
+    @_safe
+    def backups(self) -> dict:
+        return {"backups": self._ws.list_backups()}
+
+    @_safe
+    def start_over(self, clear_files: bool) -> dict:
+        d = self._ws.start_over(bool(clear_files))
+        self._r = None
+        where = f"backups/{d.name}" if d else ""
+        return {"ok": True, "backup": where}
+
+    @_safe
+    def restore_backup(self, name: str) -> dict:
+        self._ws.restore_backup(name)
+        self._r = None
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ summary
+    @_safe
+    def summary(self) -> dict:
+        r = self._ensure()
+        if r is None:
+            return {"notReady": True}
+        st = r.statements
+        bank_net = st[-1].ending - st[0].beginning
+        gb = gap_breakdown(r)
+        sheet_net = gb[1][1]
+        gap = gb[-1][1]
+        parts = []
+        for k, v in gb[2:-1]:
+            title, expl, target = GAP_TEXT.get(k, (k, "", ""))
+            parts.append({"title": title, "explain": expl, "amount": money(v), "target": target})
+        n_scope = len([l for l in r.ledger_scope])
+        n_found = len([l for l in r.ledger_scope if l.id in self._ml])
+        n_set = len([l for l in r.ledger_scope if l.id in r.ignored_ledger])
+        pers = periods(st, r.ledger_all, self._ws.state.unavailable)
+        outside = [{"start": iso(p.start), "end": iso(p.end), "status": p.status, "reason": p.reason,
+                    "rows": len(p.rows), "in": money(p.sheet_in), "out": money(p.sheet_out)}
+                   for p in pers if p.status != "covered" and p.rows]
+        months = []
+        for x in monthly_summary(r):
+            months.append({"month": x["month"],
+                           "bankIn": money(x["bank_in"]), "sheetIn": money(x["sheet_in"]),
+                           "bankOut": money(x["bank_out"]), "sheetOut": money(x["sheet_out"]),
+                           "openBank": money(x["unm_bank_in"] + x["unm_bank_out"]),
+                           "openSheet": money(x["unm_sheet_in"] + x["unm_sheet_out"])})
+        problems = [f"{s.file}: {p}" for s in st for p in s.problems]
+        return {
+            "start": iso(st[0].period_start), "end": iso(st[-1].period_end),
+            "statements": len(st), "verified": not problems, "problems": problems,
+            "opening": money(st[0].beginning), "closing": money(st[-1].ending),
+            "bankNet": money(bank_net), "sheetNet": money(sheet_net), "gap": money(gap),
+            "parts": parts,
+            "sheetRows": n_scope, "sheetFound": n_found, "sheetSetAside": n_set,
+            "counts": self._counts(),
+            "outside": outside, "months": months,
+            "workbook": self._ws.workbook_path().name,
+            "holder": self._holder(), "fund": self._fund(),
+        }
+
+    def _holder(self) -> dict:
+        r = self._r
+        h = holder_summary(r)
+        return {"in": money(h["in"]), "out": money(h["out"]), "merchant": money(h["merchant"]),
+                "net": money(h["net"]), "lines": h["lines"], "merchantLines": h["merchant_lines"],
+                "marked": h["marked"], "byName": h["by_name"], "names": r.holder_names,
+                "merchantIsPersonal": r.settings.merchant_is_personal}
+
+    def _fund(self) -> dict | None:
+        fp = fund_position(self._r)
+        if not fp:
+            return None
+        return {k: (iso(v) if isinstance(v, date) else money(v)) for k, v in fp.items()}
+
+    def _counts(self) -> dict:
+        r = self._r
+        return {
+            "suggestions": len(r.suggestions),
+            "bank": len(r.unmatched_bank), "bankAmount": money(sum((b.amount for b in r.unmatched_bank), ZERO)),
+            "sheet": len(r.unmatched_ledger),
+            "sheetAmount": money(sum((l.amount for l in r.unmatched_ledger), ZERO)),
+            "passthrough": len(r.passthrough),
+            "charges": len(r.bank_only),
+            "chargesAmount": money(sum((b.debit - b.credit for b in r.bank_only), ZERO)),
+            "matched": len(r.matches),
+            "dismissed": len(r.ignored_bank) + len(r.ignored_ledger),
+            "check": sum(1 for m in r.matches if m.method != "manual" and self._evidence(m).confidence == "weak"),
+            "rejected": len(self._ws.state.rejected),
+            "personal": len(self._personal_items()),
+        }
+
+    def _personal_items(self) -> list[BankTxn]:
+        r = self._r
+        xs = list(r.personal)
+        if r.settings.merchant_is_personal:
+            xs += [b for b in r.bank_only if b.kind == "merchant"]
+        return sorted(xs, key=lambda b: (b.date, b.id))
+
+    # ------------------------------------------------------------------ filters
+    STATUS_GROUPS = {
+        "matched": {"matched", "linked"}, "possible": {"suggested"},
+        "unmatched": {"unmatched-bank", "unmatched-sheet"}, "aside": {"ignored"},
+        "passthrough": {"pass-through"}, "charges": {"bank charge", "transfer charges"},
+        "nostatement": {"no statement", "unavailable"}, "personal": {"personal"},
+    }
+
+    @staticmethod
+    def _norm(f: dict | None) -> dict:
+        f = dict(f or {})
+        out: dict = {}
+        if f.get("dir") in ("in", "out"):
+            out["dir"] = f["dir"]
+        if f.get("side") in ("bank", "sheet"):
+            out["side"] = f["side"]
+        for k in ("from", "to"):
+            try:
+                if f.get(k):
+                    out[k] = date.fromisoformat(f[k]).isoformat()
+            except ValueError:
+                pass
+        for k in ("min", "max"):
+            try:
+                v = str(f.get(k, "")).replace(",", "").replace("₱", "").strip()
+                if v:
+                    out[k] = Decimal(v)
+            except InvalidOperation:
+                pass
+        for k in ("status", "types", "kinds", "confidence"):
+            if f.get(k):
+                out[k] = set(f[k])
+        for k in ("member", "admin"):
+            if f.get(k):
+                out[k] = str(f[k]).lower()
+        return out
+
+    def _ok(self, d: dict, f: dict) -> bool:
+        if not f:
+            return True
+        if "dir" in f and d["dir"] != f["dir"]:
+            return False
+        if "side" in f and d["side"] != f["side"]:
+            return False
+        if "from" in f and (not d["date"] or d["date"] < f["from"]):
+            return False
+        if "to" in f and (not d["date"] or d["date"] > f["to"]):
+            return False
+        amt = Decimal(d["amount"])
+        if "min" in f and amt < f["min"]:
+            return False
+        if "max" in f and amt > f["max"]:
+            return False
+        if "status" in f and not any(d["status"] in self.STATUS_GROUPS.get(g, ()) for g in f["status"]):
+            return False
+        if "types" in f and not (d["side"] == "sheet" and d["what"] in f["types"]):
+            return False
+        if "kinds" in f and not (d["side"] == "bank" and d.get("kind") in f["kinds"]):
+            return False
+        if "member" in f and f["member"] not in {m.lower() for m in d.get("members", [])}:
+            return False
+        if "admin" in f and (d.get("admin") or "").lower() != f["admin"]:
+            return False
+        return True
+
+    def _pair_ok(self, m: dict, f: dict) -> bool:
+        if not f:
+            return True
+        if "confidence" in f and m.get("confidence") not in f["confidence"]:
+            return False
+        g = {k: v for k, v in f.items() if k not in ("confidence", "status", "side")}
+        if not g:
+            return True
+        # date & direction come from the bank side; anything else may hit either side
+        bank, rest = m.get("bank", []), m.get("bank", []) + m.get("sheet", [])
+        dg = {k: v for k, v in g.items() if k in ("dir", "from", "to")}
+        og = {k: v for k, v in g.items() if k not in ("dir", "from", "to")}
+        return any(self._ok(x, dg) for x in bank) and (not og or any(self._ok(x, og) for x in rest))
+
+    @_safe
+    def facets(self) -> dict:
+        r = self._ensure()
+        if r is None:
+            return {"notReady": True}
+        dates = sorted([l.date for l in r.ledger_all if l.date] + [b.date for b in r.bank_all])
+        months = sorted({d.strftime("%Y-%m") for d in dates})
+        kinds = Counter(b.kind for b in r.bank_all)
+        return {
+            "members": sorted({l.member for l in r.ledger_all if l.member}, key=str.lower),
+            "admins": sorted({l.admin for l in r.ledger_all if l.admin}, key=str.lower),
+            "types": sorted({l.type for l in r.ledger_all if l.type}, key=str.lower),
+            "kinds": [{"key": k, "label": KIND_TEXT.get(k, k.replace("_", " ").title()), "n": n}
+                      for k, n in kinds.most_common()],
+            "months": months,
+            "statements": [{"label": st.label, "from": iso(st.period_start), "to": iso(st.period_end)}
+                           for st in r.statements],
+            "first": iso(dates[0]) if dates else "", "last": iso(dates[-1]) if dates else "",
+        }
+
+    # ------------------------------------------------------------------ lists
+    def _list(self, kind: str) -> list:
+        r = self._r
+        if kind == "suggestions":
+            return [self._match_dict(m, i) for i, m in enumerate(r.suggestions, 1)]
+        if kind == "check":
+            weak = [m for m in r.matches if m.method != "manual" and self._evidence(m).confidence == "weak"]
+            weak.sort(key=lambda m: min(b.date for b in m.bank))
+            return [self._match_dict(m, i) for i, m in enumerate(weak, 1)]
+        if kind == "bank":
+            return [self._bank_dict(b) for b in sorted(r.unmatched_bank, key=lambda b: (b.date, b.id))]
+        if kind == "sheet":
+            return [self._sheet_dict(l) for l in sorted(r.unmatched_ledger, key=lambda l: (l.date, l.row))]
+        if kind == "passthrough":
+            return [self._match_dict(m, i) for i, m in enumerate(r.passthrough, 1)]
+        if kind == "charges":
+            return [self._bank_dict(b) for b in sorted(r.bank_only, key=lambda b: (b.date, b.id))]
+        if kind == "matched":
+            return [self._match_dict(m) for m in sorted(r.matches, key=lambda m: min(b.date for b in m.bank),
+                                                        reverse=True)]
+        if kind == "rejected":
+            out = []
+            for i, x in enumerate(self._ws.state.rejected):
+                out.append({"index": i, "at": x.get("at", ""),
+                            "bank": [self._bank_dict(self._bmap[j], False) for j in x["bank"] if j in self._bmap],
+                            "sheet": [self._sheet_dict(self._lmap[j], False) for j in x["ledger"] if j in self._lmap]})
+            return out
+        if kind == "personal":
+            return [self._bank_dict(b) for b in self._personal_items()]
+        if kind == "dismissed":
+            return [self._bank_dict(self._bmap[i]) for i in r.ignored_bank if i in self._bmap] + \
+                   [self._sheet_dict(self._lmap[i]) for i in r.ignored_ledger if i in self._lmap]
+        return []
+
+    def _filtered(self, kind: str, f: dict) -> list:
+        xs = self._list(kind)
+        if not f:
+            return xs
+        if kind in ("suggestions", "check", "passthrough", "matched", "rejected"):
+            return [m for m in xs if self._pair_ok(m, f)]
+        return [x for x in xs if self._ok(x, f)]
+
+    @_safe
+    def items(self, kind: str, filters: dict | None = None) -> dict:
+        r = self._ensure()
+        if r is None:
+            return {"notReady": True}
+        f = self._norm(filters)
+        out = self._filtered(kind, f)
+        res = {"items": out, "counts": self._counts(), "filtered": bool(f)}
+        if f:
+            tabs = ("suggestions", "check", "bank", "sheet", "passthrough") \
+                if kind in ("suggestions", "check", "bank", "sheet", "passthrough") \
+                else ("matched", "personal", "dismissed", "charges", "rejected")
+            res["shown"] = {t: len(self._filtered(t, f)) for t in tabs}
+        return res
+
+    @_safe
+    def candidates(self, item_id: str, query: str = "") -> dict:
+        """Opposite-side entries that could go with this one, best first."""
+        self._ensure()
+        x = self._bmap.get(item_id) or self._lmap.get(item_id)
+        if x is None:
+            return {"items": []}
+        is_bank = isinstance(x, BankTxn)
+        if is_bank:
+            pool = [l for l in self._r.ledger_all if l.date and l.direction == x.direction
+                    and l.type.lower() != "transfer charges"]
+        else:
+            pool = [b for b in self._r.bank_all if b.direction == x.direction and b.kind not in BANK_ONLY_KINDS]
+        q = query.strip().lower()
+        scored = []
+        for y in pool:
+            if x.date is None:
+                continue
+            gap = abs((y.date - x.date).days)
+            st = self._status_sheet(y) if is_bank else self._status_bank(y)
+            free = st in ("unmatched-sheet", "unmatched-bank", "suggested", "pass-through", "no statement", "personal")
+            if q:
+                hay = f"{y.id} {getattr(y, 'member', '')} {getattr(y, 'type', '')} {getattr(y, 'counterparty', '')} " \
+                      f"{getattr(y, 'description', '')} {y.amount} {iso(y.date)}".lower()
+                if not all(t in hay for t in q.split()):
+                    continue
+                score = gap + (0 if free else 200)
+            else:
+                if gap > 31:
+                    continue
+                diff = abs(y.amount - x.amount)
+                if diff > max(x.amount * Decimal("0.5"), Decimal(10)) and y.amount > x.amount:
+                    continue
+                score = (0 if free else 200) + float(diff / max(x.amount, Decimal(1))) * 40 + gap
+            scored.append((score, y))
+        scored.sort(key=lambda z: z[0])
+        mk = self._sheet_dict if is_bank else self._bank_dict
+        return {"items": [mk(y) for _, y in scored[:40]]}
+
+    # ------------------------------------------------------------------ decisions
+    @_safe
+    def link(self, bank_ids: list[str], sheet_ids: list[str], note: str = "") -> dict:
+        self._ensure()
+        if not bank_ids or not sheet_ids:
+            return {"error": "Pick at least one bank transaction and one sheet entry."}
+        tb = sum((self._bmap[i].amount for i in bank_ids if i in self._bmap), ZERO)
+        tl = sum((self._lmap[i].amount for i in sheet_ids if i in self._lmap), ZERO)
+        self._ws.link(bank_ids, sheet_ids, note)
+        self._run()
+        return {"ok": True, "diff": money(tb - tl)}
+
+    @_safe
+    def dismiss(self, item_id: str, reason: str) -> dict:
+        if not reason.strip():
+            return {"error": "Please give a reason so others know why."}
+        self._ws.ignore(item_id, reason.strip())
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def dismiss_pair(self, bank_ids: list[str], reason: str) -> dict:
+        for i in bank_ids:
+            self._ws.ignore(i, reason)
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def why(self, item_id: str) -> dict:
+        self._ensure()
+        x = self._bmap.get(item_id) or self._lmap.get(item_id)
+        if x is None:
+            return {"checks": []}
+        return {"checks": [{"level": c.level, "text": c.text} for c in self._ex.why_not(x)]}
+
+    @_safe
+    def reject(self, bank_ids: list[str], sheet_ids: list[str]) -> dict:
+        self._ws.reject(bank_ids, sheet_ids)
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def confirm(self, bank_ids: list[str], sheet_ids: list[str]) -> dict:
+        self._ws.link(bank_ids, sheet_ids, "checked and confirmed")
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def unreject(self, index: int) -> dict:
+        self._ws.unreject(int(index))
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def copy_text(self, text: str) -> dict:
+        return {"ok": copy_text(text)}
+
+    @_safe
+    def open_statement(self, file: str) -> dict:
+        p = (self._ws.folder / "statements" / Path(file).name)
+        return {"ok": p.is_file() and open_path(p)}
+
+    @_safe
+    def open_workbook(self) -> dict:
+        return {"ok": open_path(self._ws.workbook_path())}
+
+    @_safe
+    def mark_personal(self, bank_id: str, reason: str = "") -> dict:
+        self._ensure()
+        b = self._bmap.get(bank_id)
+        if b is None:
+            return {"error": "Only bank transactions can be marked as the account holder's own money."}
+        if b.kind in BANK_ONLY_KINDS:
+            return {"error": "Bank charges and shop payments are handled separately."}
+        self._ws.mark_personal(bank_id, reason)
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def set_holder(self, name: str, is_holder: bool) -> dict:
+        self._ws.set_holder_name(name, bool(is_holder))
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def set_merchant_personal(self, on: bool) -> dict:
+        self._ws.state.settings["merchant_is_personal"] = bool(on)
+        self._ws.save()
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def crosschecks(self) -> dict:
+        r = self._ensure()
+        if r is None:
+            return {"notReady": True}
+        cc = run_checks(r, self._ws.workbook_path())
+
+        def out(v):
+            if isinstance(v, Decimal):
+                return money(v)
+            if isinstance(v, date):
+                return iso(v)
+            if isinstance(v, dict):
+                return {k: out(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [out(x) for x in v]
+            return v
+        return out(cc)
+
+    @_safe
+    def undo(self, item_id: str) -> dict:
+        self._ensure()
+        if item_id in self._ws.state.personal_bank:
+            self._ws.unmark_personal(item_id)
+        elif item_id in self._r.personal_reasons:
+            return {"error": "This is under the account holder's own name. Change that on the Bank names page, "
+                             "or use Find match if it's paluwagan money."}
+        elif item_id in self._r.ignored_bank or item_id in self._r.ignored_ledger:
+            self._ws.unignore(item_id)
+        elif not self._ws.unlink(item_id):
+            return {"error": "Only matches you made yourself can be undone."}
+        self._run()
+        return {"ok": True}
+
+    @_safe
+    def set_note(self, item_id: str, note: str) -> dict:
+        self._ws.set_note(item_id, note)
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ members & names
+    @_safe
+    def members(self) -> dict:
+        r = self._ensure()
+        if r is None:
+            return {"notReady": True}
+        out = []
+        for x in member_summary(r):
+            out.append({"member": x["member"], "rows": x["rows"], "in": money(x["in"]), "out": money(x["out"]),
+                        "found": x["matched"], "open": x["unmatched"], "openAmount": money(x["unmatched_amt"]),
+                        "bankNames": x["bank_names"]})
+        out.sort(key=lambda m: m["member"].lower())
+        return {"members": out}
+
+    @_safe
+    def member_rows(self, member: str) -> dict:
+        self._ensure()
+        rows = [l for l in self._r.ledger_all if (l.member or "(blank)") == member]
+        rows.sort(key=lambda l: (l.date or date.min, l.row))
+        return {"items": [self._sheet_dict(l) for l in rows]}
+
+    @_safe
+    def names(self) -> dict:
+        r = self._ensure()
+        if r is None:
+            return {"notReady": True}
+        agg: dict[str, list] = defaultdict(lambda: [Counter(), ZERO, None])
+        for b in r.bank_all:
+            if b.counterparty:
+                a = agg[b.counterparty.upper()]
+                a[0][b.direction] += 1
+                a[1] += b.amount
+                a[2] = max(a[2] or b.date, b.date)
+        user, learned = self._ws.state.aliases, r.learned_aliases
+        out = []
+        for name in sorted(agg):
+            c, tot, last = agg[name]
+            src = "you" if name in user else "learned" if name in learned else ""
+            out.append({"name": name, "in": c["in"], "out": c["out"], "total": money(tot), "last": iso(last),
+                        "member": user.get(name) or learned.get(name, ""), "source": src,
+                        "holder": name in r.holder_names})
+        members = sorted({l.member for l in r.ledger_all if l.member}, key=str.lower)
+        return {"names": out, "members": members}
+
+    @_safe
+    def set_alias(self, name: str, member: str) -> dict:
+        self._ws.set_alias(name, member)
+        self._run()
+        return {"ok": True}
+
+    # ------------------------------------------------------------------ search
+    @_safe
+    def search(self, q: str, filters: dict | None = None) -> dict:
+        res = self._search_all(q, filters)
+        if "items" in res:
+            res["items"] = res["items"][:500]
+        return res
+
+    @_safe
+    def _search_all(self, q: str, filters: dict | None = None) -> dict:
+        r = self._ensure()
+        f = self._norm(filters)
+        q = q or ""
+        if r is None or (not q.strip() and not f):
+            return {"items": [], "total": 0, "in": "0.00", "out": "0.00"}
+        words, nums, ranges, gts, lts, dates = [], [], [], [], [], []
+        side = direction = None
+        statuses: set[str] = set()
+        status_words = {"matched": {"matched", "linked"}, "unmatched": {"unmatched-bank", "unmatched-sheet"},
+                        "missing": {"unmatched-bank", "unmatched-sheet"}, "suggested": {"suggested"},
+                        "linked": {"linked"}, "ignored": {"ignored"}, "dismissed": {"ignored"},
+                        "charge": {"bank charge"}, "charges": {"bank charge"}, "pass-through": {"pass-through"},
+                        "personal": {"personal"}, "holder": {"personal"}}
+        for tk in q.lower().split():
+            tkc = tk.replace(",", "").replace("₱", "")
+            try:
+                if ".." in tkc:
+                    a, b = tkc.split("..")
+                    ranges.append((Decimal(a), Decimal(b)))
+                    continue
+                if tkc[:1] in "><" and len(tkc) > 1:
+                    (gts if tkc[0] == ">" else lts).append(Decimal(tkc[1:]))
+                    continue
+                if re.fullmatch(r"\d+(\.\d+)?", tkc) and not re.fullmatch(r"20\d\d", tkc):
+                    nums.append(Decimal(tkc))
+                    continue
+            except InvalidOperation:
+                pass
+            if re.fullmatch(r"20\d\d(-\d\d){0,2}", tk):
+                dates.append(tk)
+            elif tk in ("bank", "sheet"):
+                side = tk
+            elif tk in ("in", "out"):
+                direction = tk
+            elif tk in status_words:
+                statuses |= status_words[tk]
+            else:
+                words.append(tk)
+        notes = self._ws.state.notes
+
+        def ok(x, status, hay):
+            if side and side != ("bank" if isinstance(x, BankTxn) else "sheet"):
+                return False
+            if direction and x.direction != direction:
+                return False
+            if statuses and status not in statuses:
+                return False
+            if nums and x.amount not in nums:
+                return False
+            if any(not (a <= x.amount <= b) for a, b in ranges):
+                return False
+            if any(x.amount <= g for g in gts) or any(x.amount >= l_ for l_ in lts):
+                return False
+            if dates and not any(iso(x.date).startswith(d) for d in dates):
+                return False
+            return all(w in hay for w in words)
+
+        out = []
+        for b in r.bank_all:
+            st = self._status_bank(b)
+            hay = f"{b.id} {b.description} {b.details} {b.counterparty} {notes.get(b.id, '')}".lower()
+            if b.id in self._mb:
+                hay += " " + " ".join(l.member for l in self._mb[b.id].ledger).lower()
+            if ok(b, st, hay):
+                d = self._bank_dict(b)
+                if self._ok(d, f):
+                    out.append((b.date, 0, d))
+        for l in r.ledger_all:
+            st = self._status_sheet(l)
+            hay = f"{l.id} row {l.row} {l.type} {l.member} {l.note} {l.admin} {notes.get(l.id, '')}".lower()
+            if ok(l, st, hay):
+                d = self._sheet_dict(l)
+                if self._ok(d, f):
+                    out.append((l.date or date.min, 1, d))
+        out.sort(key=lambda z: (z[0], z[1]))
+        items = [z[2] for z in out]
+        tin = sum((Decimal(i["amount"]) for i in items if i["dir"] == "in"), ZERO)
+        tout = sum((Decimal(i["amount"]) for i in items if i["dir"] == "out"), ZERO)
+        sort = (filters or {}).get("sort", "date")
+        if sort == "date-desc":
+            items.reverse()
+        elif sort in ("amount", "amount-desc"):
+            items.sort(key=lambda i: Decimal(i["amount"]), reverse=sort == "amount-desc")
+        return {"items": items, "total": len(items), "in": money(tin), "out": money(tout)}
+
+    # ------------------------------------------------------------------ export
+    @_safe
+    def export(self) -> dict:
+        r = self._ensure()
+        name = f"Reconciliation {datetime.now():%Y-%m-%d %H%M}.xlsx"
+        path = export(r, self._ws.folder / name, self._ws.state.notes, self._ws.workbook_path())
+        open_path(path)
+        return {"ok": True, "path": str(path), "name": path.name}
+
+    CSV_COLUMNS = ["Date", "Source", "In/Out", "Amount", "Signed amount", "Status", "Name / member", "Type",
+                   "Linked members", "Matched with", "BPI text", "Statement file", "Statement page",
+                   "Balance after", "Sheet row", "Ticked in column H", "Logged by", "Sheet note (col I/J)",
+                   "Your note", "Set-aside reason", "Reference", "ID"]
+
+    def _csv_row(self, x: dict) -> list:
+        bank = x["side"] == "bank"
+        ref = x.get("ref", {})
+        amt = Decimal(x["amount"])
+        partners = "; ".join(
+            (f"bank {p['date']} {p['amount']}{' ' + p['name'] if p.get('name') else ''} ({p['statement']} p.{p['ref']['page']})"
+             if p["side"] == "bank" else f"sheet row {p['row']} {p.get('name') or ''} {p['what']} {p['amount']}")
+            for p in x.get("partners", []))
+        return [
+            x["date"] or x.get("dateRaw", ""), "Bank" if bank else "Sheet", "In" if x["dir"] == "in" else "Out",
+            money(amt), money(amt if x["dir"] == "in" else -amt), x["statusText"], x.get("name") or "", x["what"],
+            ", ".join(x.get("members", [])), partners,
+            (x["bankText"] + (" " + x["details"] if x.get("details") else "")) if bank else "",
+            ref.get("file", "") if bank else "", ref.get("page", "") if bank else "",
+            ref.get("balance", "") if bank else "",
+            "" if bank else x["row"], "" if bank else ("Yes" if ref.get("checked") else "No"),
+            "" if bank else (x.get("admin") or ""), "" if bank else (x.get("sheetNote") or ""),
+            x.get("note", ""), x.get("reason", ""), ref.get("text", ""), x["id"],
+        ]
+
+    def export_search(self, q: str = "", filters: dict | None = None, fmt: str = "xlsx",
+                      label: str = "") -> dict:
+        """Save everything the current search & filters find (not just the 500 shown).
+
+        fmt "xlsx": a workbook with formulas (visible-row totals, summary by status/month/member/type,
+        admin check columns). fmt "csv": plain rows.
+        """
+        import csv
+        from ..search_export import write_search_xlsx
+        fmt = "csv" if fmt == "csv" else "xlsx"
+        if not (q or "").strip() and not self._norm(filters):
+            return {"error": "Search for something or pick a filter first."}
+        name = f"Paluwagan search {datetime.now():%Y-%m-%d %H%M}.{fmt}"
+        if self._window:
+            import webview
+            res = self._window.create_file_dialog(
+                webview.FileDialog.SAVE, directory=str(Path.home() / "Downloads"), save_filename=name,
+                file_types=(("Excel workbook (*.xlsx)",) if fmt == "xlsx" else ("CSV file (*.csv)",)))
+            if not res:
+                return {"cancelled": True}
+            path = Path(res if isinstance(res, str) else res[0])
+        else:
+            path = self._ws.folder / name
+        if path.suffix.lower() != "." + fmt:
+            path = path.with_suffix("." + fmt)
+        with self._lock:
+            found = self._search_all(q, filters)
+            if "error" in found:
+                return found
+            if fmt == "csv":
+                # utf-8 with BOM so Excel shows names correctly
+                with open(path, "w", newline="", encoding="utf-8-sig") as fh:
+                    w = csv.writer(fh)
+                    w.writerow(self.CSV_COLUMNS)
+                    for x in found["items"]:
+                        w.writerow(self._csv_row(x))
+            else:
+                r = self._r
+                write_search_xlsx(path, found["items"], {
+                    "query": (q or "").strip(), "filters": label, "at": datetime.now(),
+                    "title": "Search results" + (f" – “{q.strip()}”" if (q or "").strip() else ""),
+                    "workbook": self._ws.workbook_path().name,
+                    "statements": ", ".join(f"{st.label} ({st.file})" for st in r.statements),
+                })
+        if fmt == "xlsx" and self._window:
+            open_path(path)
+        return {"ok": True, "path": str(path), "name": path.name, "rows": found["total"]}
+
+    def export_csv(self, q: str = "", filters: dict | None = None) -> dict:
+        return self.export_search(q, filters, "csv")
+
+    @_safe
+    def reveal_folder(self) -> dict:
+        return {"ok": open_path(self._ws.folder)}

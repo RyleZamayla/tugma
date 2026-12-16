@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-eval'; connect-src 'self'">
+<title>Tugma</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<aside id="side">
+  <div id="brand"><div class="t">Tugma</div><div class="s">Paluwagan sheet vs. BPI statements</div></div>
+  <nav id="nav">
+    <button class="nav" data-page="files"><span class="ico">📁</span>Files<span class="badge hidden" id="b-files"></span></button>
+    <button class="nav" data-page="summary"><span class="ico">📊</span>Summary</button>
+    <button class="nav" data-page="review"><span class="ico">✅</span>To review<span class="badge hidden" id="b-review"></span></button>
+    <button class="nav" data-page="done"><span class="ico">🗂️</span>Matched &amp; set aside</button>
+    <button class="nav" data-page="search"><span class="ico">🔎</span>Search &amp; filter</button>
+    <button class="nav" data-page="checks"><span class="ico">🧮</span>Cross-checks</button>
+    <button class="nav" data-page="members"><span class="ico">👥</span>Members</button>
+    <button class="nav" data-page="names"><span class="ico">🏷️</span>Bank names</button>
+    <button class="nav" data-page="help"><span class="ico">❔</span>How it works</button>
+  </nav>
+  <div class="grow"></div>
+  <div class="foot">
+    <button id="btn-export">⬇︎ Export to Excel</button>
+    <button id="btn-folder">Open workspace folder</button>
+  </div>
+</aside>
+<div id="main">
+  <header id="top">
+    <div><h1 id="title">Tugma</h1><div class="sub" id="subtitle"></div></div>
+    <div class="grow"></div>
+    <input id="q" type="search" placeholder="Search names, amounts, dates…  e.g. juan 5000" autocomplete="off">
+  </header>
+  <div id="content"><div class="loading">Loading…</div></div>
+</div>
+<div id="toasts"></div>
+<script src="app.js"></script>
+</body>
+</html>

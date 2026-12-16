@@ -1,0 +1,59 @@
+# Quick checks on every push and pull request. Runs on GitHub's machines with NO real data:
+# workspace/ is git-ignored, so only the code is tested. Free for public repositories.
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest,  python: "3.10" }
+          - { os: ubuntu-latest,  python: "3.13" }
+          - { os: windows-latest, python: "3.12" }
+          - { os: macos-15,       python: "3.12" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install .
+      - name: Byte-compile
+        run: python -m compileall -q paluwagan packaging/launch.py
+      - name: Import every module
+        shell: bash
+        run: |
+          python - <<'PY'
+          import importlib
+          for m in "bank ledger recon evidence crosscheck coverage store report search_export desktop cli tui gui.api gui.window".split():
+              importlib.import_module("paluwagan." + m)
+              print("ok", m)
+          PY
+      - name: CLI starts
+        run: paluwagan --help
+      - name: Window assets are packaged
+        shell: bash
+        run: python -c "import importlib.resources as r; d=r.files('paluwagan.gui')/'static'; assert all((d/f).is_file() for f in ('index.html','app.js','app.css'))"
+      - if: runner.os == 'Linux'
+        name: JavaScript syntax
+        run: node --check paluwagan/gui/static/app.js
+      - if: runner.os == 'Linux'
+        name: Windows scripts stay ASCII + CRLF
+        run: |
+          for f in *.bat packaging/*.ps1; do
+            if LC_ALL=C grep -q '[^[:print:][:space:]]' "$f"; then echo "non-ASCII: $f"; exit 1; fi
+            if [ "$(grep -c $'\r$' "$f")" != "$(wc -l < "$f")" ]; then echo "not CRLF: $f"; exit 1; fi
+          done

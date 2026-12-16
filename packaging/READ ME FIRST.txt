@@ -44,6 +44,9 @@ First time on Windows
     It isn't signed by a publisher.
   - Needs Microsoft Edge WebView2 (already on Windows 11 and up-to-date Windows 10;
     otherwise get the "Evergreen Runtime" from Microsoft's WebView2 page).
+  - Error "Failed to resolve Python.Runtime.Loader.Initialize": Windows blocked the
+    files because the zip was downloaded. Delete the extracted folder, right-click
+    the zip > Properties > tick "Unblock" > OK, then extract it again.
 
 If the folder next to the app can't be written to (e.g. Program Files, or an NTFS
 stick on a Mac), the app keeps its data in Documents/Tugma/workspace

@@ -1,0 +1,10 @@
+#!/bin/bash
+# Double-click launcher: opens the reconciler window without a Terminal.
+# If the app isn't installed yet, hands over to Tugma.command (which shows progress).
+HERE="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$HERE" || exit 1
+if [ -x .venv/bin/paluwagan ] && .venv/bin/python -c "import webview" >/dev/null 2>&1; then
+  mkdir -p workspace/statements
+  exec .venv/bin/paluwagan workspace
+fi
+open -a Terminal "$HERE/Tugma.command"

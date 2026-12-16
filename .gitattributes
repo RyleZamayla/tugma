@@ -1,0 +1,7 @@
+* text=auto
+*.bat     text eol=crlf
+*.ps1     text eol=crlf
+packaging/*.txt text eol=crlf
+*.command text eol=lf
+*.sh      text eol=lf
+Tugma.app/Contents/MacOS/* text eol=lf

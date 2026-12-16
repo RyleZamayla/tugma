@@ -1,0 +1,29 @@
+.venv/
+__pycache__/
+*.egg-info/
+build/
+.DS_Store
+# real financial data – never commit
+workspace/*
+!workspace/statements/
+workspace/statements/*
+!workspace/statements/.keep
+Reconciliation*.xlsx
+
+# backups made when starting over – real financial data
+workspace-backup-*/
+
+# build outputs
+dist/
+.build-venv/
+.venv-win/
+.python/
+.python-mac/
+.build-venv-mac*/
+
+# local tool settings
+.claude/settings.local.json
+*.log
+
+# local notes with real figures (repo is public)
+CLAUDE.local.md

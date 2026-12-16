@@ -1,0 +1,52 @@
+Tugma - the Paluwagan reconciler (Mac and Windows)
+==================================================
+
+This folder can hold both versions side by side, e.g. on a USB stick:
+
+  Tugma.app              <- Mac (Apple Silicon: M1/M2/M3/M4...)
+  Tugma (Intel Mac).app  <- older Intel Macs, if it was built
+  Tugma.exe + _internal  <- Windows 10/11 (keep the two together)
+  workspace                             <- YOUR DATA, shared by all of them
+  READ ME FIRST.txt
+
+Start it:   Mac: double-click "Tugma.app".
+            Windows: double-click "Tugma.exe".
+            No Python, no installing, no internet needed.
+
+Your data:  everything the app keeps - the statement PDFs and workbook you add,
+            your matches and notes, backups and exports - is in "workspace".
+            Work on a Mac, plug the stick into a Windows PC, and carry on.
+            Copy the whole folder to move the app WITH your data; copy it without
+            "workspace" to give someone an empty app.
+
+            The workspace holds members' financial data and bank account numbers.
+            A lost USB stick means that data is exposed: keep the stick somewhere
+            safe, don't email the folder or put it on a shared drive, and delete
+            old copies you don't need.
+
+USB stick:  format it as exFAT - both Macs and Windows can read AND write it.
+            (NTFS is read-only on a Mac; Mac-formatted sticks don't open on Windows.)
+            Close the app before unplugging the stick.
+
+First time on a Mac
+  - Copied from a USB stick: it should simply open.
+  - Downloaded (zip from the internet/email): macOS blocks apps that aren't from
+    a registered developer. Open System Settings > Privacy & Security, scroll
+    down and click "Open Anyway" next to Tugma, then open it again.
+  - Mac: the app opens but uses Documents: a downloaded app is run by macOS from
+    a hidden copy, so it can't see the "workspace" folder next to it (the Files
+    page says so). Fix it once: open Terminal and run
+        xattr -dr com.apple.quarantine "/Volumes/<stick>/Tugma"
+    (drag the folder into Terminal to type its path), then open the app again.
+
+First time on Windows
+  - If Windows says it protected your PC: click "More info" > "Run anyway".
+    It isn't signed by a publisher.
+  - Needs Microsoft Edge WebView2 (already on Windows 11 and up-to-date Windows 10;
+    otherwise get the "Evergreen Runtime" from Microsoft's WebView2 page).
+
+If the folder next to the app can't be written to (e.g. Program Files, or an NTFS
+stick on a Mac), the app keeps its data in Documents/Tugma/workspace
+instead and says so on the Files page.
+
+Problems:   errors are written to workspace/paluwagan.log

@@ -1,0 +1,73 @@
+# Builds the portable app for Windows and Mac on GitHub's machines and puts them in ONE folder,
+# ready to copy to a USB stick (the apps share the "workspace" folder next to them).
+# Run it from the repository's Actions tab ("Build portable app" > "Run workflow") and download
+# "Tugma (USB)" from the run's Artifacts, or push a version tag (git tag v2.0.1 && git push origin v2.0.1)
+# to also publish the zip as a GitHub Release.
+# The repository is PUBLIC: workspace/ (real member data) is git-ignored and is never part of a build,
+# and Releases/Artifacts are visible to anyone. The apps are unsigned (macOS: right-click > Open the first time).
+name: Build portable app
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: python -m pip install --upgrade pip pyinstaller .
+      - run: pyinstaller packaging/paluwagan.spec --noconfirm --clean
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: dist/Tugma }
+
+  mac:
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, arch: arm64 }          # Apple Silicon
+          - { runner: macos-15-intel, arch: x86_64 }   # Intel Macs (GitHub's last Intel image)
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build_mac.command < /dev/null
+      - if: matrix.arch == 'x86_64'
+        run: mv "dist/Tugma/Tugma.app" "dist/Tugma/Tugma (Intel Mac).app"
+      - run: ditto -c -k --keepParent "dist/Tugma" mac-${{ matrix.arch }}.zip   # keeps the .app intact
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.arch }}
+          path: mac-${{ matrix.arch }}.zip
+
+  usb:
+    needs: [windows, mac]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { path: parts }
+      - run: |
+          OUT="usb/Tugma"; mkdir -p "$OUT/workspace/statements"
+          ditto parts/windows "$OUT"
+          for z in parts/mac-*/mac-*.zip; do ditto -x -k "$z" usb/; done
+          cp "packaging/READ ME FIRST.txt" "$OUT/"
+          ls -la "$OUT"
+          cd usb && ditto -c -k --norsrc --keepParent "Tugma" "../Tugma (USB).zip"
+      - uses: actions/upload-artifact@v4
+        with: { name: Tugma (USB), path: Tugma (USB).zip }
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: usb
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: Tugma (USB) }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" "Tugma (USB).zip" --repo "$GITHUB_REPOSITORY" --title "Tugma $GITHUB_REF_NAME" --generate-notes

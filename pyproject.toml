@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "paluwagan-reconciler"
-version = "2.0.0"
+version = "1.0.0"
 description = "Tugma – reconcile the Paluwagan workbook against BPI statement PDFs (desktop app)"
 requires-python = ">=3.10"
 dependencies = ["textual>=0.80", "openpyxl>=3.1", "pypdfium2>=4.30", "pywebview>=5.0"]

@@ -5,8 +5,8 @@
   <key>CFBundleName</key><string>Tugma</string>
   <key>CFBundleDisplayName</key><string>Tugma</string>
   <key>CFBundleIdentifier</key><string>local.tugma.app</string>
-  <key>CFBundleVersion</key><string>2.0</string>
-  <key>CFBundleShortVersionString</key><string>2.0</string>
+  <key>CFBundleVersion</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleExecutable</key><string>Tugma</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>

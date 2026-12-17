@@ -8,7 +8,14 @@ A desktop app (Mac and Windows) for the coop: members, shares, savings, loans an
 
 On the **Files** page, **Import the workbook** copies the **Trans**, **Savings** and **Loans** sheets (and the shares and officers on **Summary**) into `workspace/tugma.db`. Before anything is saved, a report shows whether the coop savings, loan profit and unpaid loans agree with the Summary sheet, and lists anything odd (loans that don't follow principal × 5% × term, names that aren't clearly one member, and so on). The **Bank Accounts** and **Final** sheets hold account and phone numbers and are never read. Importing again replaces the records, and the previous ones are kept as a backup.
 
-Share per head is worked out from the members' shares and the members marked as officers, not from typed-in numbers, so it can differ from the sheet's. The import report says by how much. Entering new loans, payments and savings in the app is the next step; until then, import again whenever the workbook changes.
+Share per head is worked out from the members' shares and the members marked as officers, not from typed-in numbers, so it can differ from the sheet's. The import report says by how much. After the import, record everything in the app. Once anything has been changed in the app, importing again is locked, so the workbook can't overwrite it.
+
+### Recording, correcting and the audit log
+
+- When the app opens, **choose who you are** (a 4-digit PIN is optional). Every change is saved with your name.
+- **+ New** (top right) records a savings deposit, a loan payment, a new loan, other money in or out, or a new member. Linked records move together: a savings deposit also credits the member's month, a payment goes on its loan, and a new loan also records the money going out.
+- Open any entry, loan or member to **Edit** it (you must say why) or **Void** it. Nothing is deleted: a voided record stops counting but stays visible with the reason.
+- The **Audit log** lists every change: who, when, what (old → new) and why. Each change is chained to the one before it, so editing `tugma.db` outside the app is flagged on the Audit log and the Coop summary. Note the log's **fingerprint** now and then (or share it in the group chat): even a log rebuilt from scratch wouldn't match it.
 
 ## Setup (once)
 
@@ -52,6 +59,8 @@ The window has a sidebar with these pages:
 |---|---|
 | **Coop summary** | Coop savings, loan profit, the officer incentive, share per head, expected vs logged cash on hand, loans that are overdue, a bank check, and each member's payout if the coop year closed today. |
 | **Loans** | Every loan: principal, 5% a month interest, term (months, paid monthly), total, paid, balance and status (*paid*, *active* or *overdue* with how many months behind). Open a loan for its schedule, payments and whether the bank shows the release and each payment. Also lists money released with no loan. |
+| **Entries** | Every peso in and out, imported or entered in the app. Filter, open, edit or void, with each entry's history. |
+| **Audit log** | Every change to the records, with who made it, when and why, and whether the log is intact. |
 | **Members** | Each member's shares, savings by month (credited vs logged), loans, profit share and final, with their entries. Non-member borrowers are listed too. The **Bank names** tab says which member is behind each name BPI shows on transfers (e.g. *FROM: JUAN D DELA CRUZ*), so more payments match on their own. |
 | **Bank matching** | *Overview*: do the records and the bank agree, and if not, why, line by line. *To review*: possible matches, matches to check, bank money not in the records, entries not in the bank, money in and straight out. *Matched & set aside*: everything already matched or set aside (with **Undo**), the account holder's own money and bank charges. |
 | **Search & filter** | Search the bank and the records together, filter, and export what you find. |
@@ -85,6 +94,7 @@ cd ~/Documents/paluwagan-reconciler
 .venv/bin/paluwagan check workspace          # print the bank matching summary
 .venv/bin/paluwagan coop workspace           # print the Coop Summary and overdue loans
 .venv/bin/paluwagan import workspace         # import the workbook into the coop records
+.venv/bin/paluwagan audit workspace          # check the audit log is intact
 .venv/bin/paluwagan export workspace -o report.xlsx
 ```
 

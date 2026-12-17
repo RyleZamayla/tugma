@@ -63,6 +63,8 @@ const ICONS = {
   coop: '<path d="M3 10.5L12 4l9 6.5"/><path d="M5 9.5V20h14V9.5"/><path d="M10 20v-5h4v5"/>',
   loans: '<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 9.5v5M18 9.5v5"/>',
   matching: '<path d="M7 7h10M7 7l3-3M7 7l3 3"/><path d="M17 17H7M17 17l-3-3M17 17l-3 3"/>',
+  entries: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+  audit: '<path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z"/><path d="M8.8 12l2.2 2.2 4.4-4.4"/>',
   files: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   summary: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   review: '<path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/>',
@@ -394,7 +396,7 @@ function rowHtml(x, opts = {}) {
   if (x.partners && x.partners.length) {
     l3 += `<div class="ri-note">↔ ${x.partners.map(p => p.side === "bank"
       ? `bank ${d(p.date)} ${peso(p.amount)}${p.name ? " " + esc(p.name) : ""}`
-      : `sheet row ${p.row}, ${esc(p.name)} ${esc(p.what)} ${peso(p.amount)}`).join("; ")}</div>`;
+      : `${p.row ? "sheet row " + p.row : "entry " + esc(p.id)}, ${esc(p.name)} ${esc(p.what)} ${peso(p.amount)}`).join("; ")}</div>`;
   }
   if (x.reason) l3 += `<div class="ri-note">${x.status === "ignored" ? "Set aside: " : x.status === "personal" ? "Account holder's own: " : ""}${esc(x.reason)}</div>`;
   if (x.note) l3 += `<div class="ri-note"><span class="notebox">Note: ${esc(x.note)}</span></div>`;
@@ -428,7 +430,9 @@ function rowHtml(x, opts = {}) {
 function refHtml(x) {
   return x.side === "bank"
     ? `<button class="ref" data-act="openPdf" data-file="${esc(x.ref.file)}" title="Open this statement">${ic("pdf", 12)}${esc(x.ref.file)} · p.${x.ref.page} · balance after ${peso(x.ref.balance)}</button>`
-    : `<button class="ref" data-act="openWb" title="Open the workbook">${ic("sheet", 12)}${esc(x.ref.sheet)} row ${x.ref.row}${x.ref.checked ? " · ✓ ticked (col H)" : ""}</button>`;
+    : x.ref.entry && S.who && S.who.db
+      ? `<button class="ref" data-act="openEntry" data-id="${esc(x.ref.entry)}" title="Open this entry (details, edit, history)">${ic("sheet", 12)}${x.ref.row ? `Trans row ${x.ref.row}` : `Entry ${esc(x.ref.entry)}`}${x.ref.checked ? " · ✓ ticked (col H)" : ""}</button>`
+      : `<button class="ref" data-act="openWb" title="Open the workbook">${ic("sheet", 12)}${esc(x.ref.sheet)} row ${x.ref.row}${x.ref.checked ? " · ✓ ticked (col H)" : ""}</button>`;
 }
 
 function miniHtml(x, withRef = true) {
@@ -875,7 +879,9 @@ PAGES.coop = async function () {
   const rep = (im.report || []).map(x => `<li><span class="pill ${x.level === "good" ? "good" : x.level === "warn" ? "warn" : ""}">${x.level === "good" ? "✓" : x.level === "warn" ? "!" : "i"}</span>
       <b>${esc(x.title)}</b>${x.detail ? `<div class="small muted">${esc(x.detail)}</div>` : ""}</li>`).join("");
 
-  content().innerHTML = `<div class="page">
+  const au = c.audit && !c.audit.ok ? `<div class="gap missing" style="margin-bottom:14px"><div class="txt"><b>The records were changed outside Tugma.</b>
+      The audit log no longer matches the data. Open the audit log to see what.</div><button class="btn sm" data-act="goAudit">Audit log</button></div>` : "";
+  content().innerHTML = `<div class="page">${au}
     <div class="tiles four">
       ${tile("Coop savings", peso(c.savings), `${plural(c.members, "member")} · ${Number(c.shares).toLocaleString()} shares`)}
       ${tile("Loan profit", peso(c.loan_profit), `${plural(lo.count, "loan")} · ${peso(lo.released)} released in ${c.year}`)}
@@ -910,7 +916,8 @@ PAGES.loans = async function () {
     <nav class="tabbar">${LOAN_TABS.map(([k, l]) => `<button class="tb ${S.loanTab === k ? "on" : ""}" data-act="loanTab" data-tab="${k}">${l}<span class="n">${n[k]}</span></button>`).join("")}</nav>
     <div class="fbar" style="margin-bottom:12px"><div class="seg">${[["", "Everyone"], ["member", "Members"], ["non", "Non-members"]].map(([v, l]) =>
       `<button class="${S.loanKind === v ? "on" : ""}" data-act="loanKind" data-v="${v}">${l}</button>`).join("")}</div>
-      <input class="f" id="loan-q" placeholder="Find a borrower…" value="${esc(S.loanQ)}" style="max-width:260px;margin-left:10px"></div>
+      <input class="f" id="loan-q" placeholder="Find a borrower…" value="${esc(S.loanQ)}" style="max-width:260px;margin-left:10px">
+      <div class="grow"></div><button class="btn primary" data-act="newLoan">+ New loan</button></div>
     <div class="card"><div class="lhd"><div class="lt"><h2>${LOAN_TABS.find(t => t[0] === S.loanTab)[1]}</h2>
       <span class="lcount">${plural(rows.length, "loan")} · ${pesoC(sum("principal"))} released · ${pesoC(sum("balance"))} still owed</span></div></div>
       <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Released</th><th>Borrower</th><th class="r">Principal</th><th class="r">Term</th>
@@ -928,7 +935,7 @@ PAGES.loans = async function () {
       <p class="ldesc">Loan releases in the entries that aren't tied to any loan. Often the loan was recorded under another name or amount.</p>
       <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Date</th><th>Name</th><th class="r">Amount</th><th>Entry</th><th></th></tr></thead><tbody>
       ${res.unlinked.map(x => `<tr><td>${d(x.date)}</td><td><b>${esc(x.member)}</b></td><td class="r num">${peso(x.amount)}</td>
-        <td><button class="lnk" data-act="findRow" data-q="${esc(x.id)}">${x.row ? `Trans row ${x.row}` : esc(x.id)}</button></td><td>${bankPill(x.bank)}</td></tr>`).join("")}
+        <td><button class="lnk" data-act="openEntry" data-id="${esc(x.id)}">${x.row ? `Trans row ${x.row}` : esc(x.id)}</button></td><td>${bankPill(x.bank)}</td></tr>`).join("")}
       </tbody></table></div></div>` : ""}
   </div>`;
   const inp = $("#loan-q");
@@ -940,12 +947,12 @@ async function openLoan(id) {
   closeDrawer();
   const sched = Array.from({ length: x.term }, (_, k) => {
     const due = addMonths(x.released, k + 1);
-    const cum = Math.min(cents(x.instalment) * (k + 1), cents(x.total));
+    const cum = k === x.term - 1 ? cents(x.total) : Math.min(cents(x.instalment) * (k + 1), cents(x.total));   // last one takes the rounding
     return `<tr><td>${k + 1}</td><td>${d(due)}</td><td class="r num">${peso(x.instalment)}</td><td class="r num">${pesoC(cum)}</td>
       <td>${cents(x.paid) >= cum ? '<span class="pill good">covered</span>' : due <= new Date().toISOString().slice(0, 10) ? '<span class="pill bad">not covered</span>' : '<span class="muted small">upcoming</span>'}</td></tr>`;
   }).join("");
   const pays = x.paymentList.map(p => `<tr><td>${p.seq}</td><td>${p.date ? d(p.date) : '<span class="muted">no date</span>'}</td>
-      <td class="r num">${peso(p.amount)}</td><td>${p.txn ? `<button class="lnk" data-act="findRow" data-q="${esc(p.txn)}">${esc(p.txn)}</button>` : ""}</td><td>${bankPill(p.bank)}</td></tr>`).join("")
+      <td class="r num">${peso(p.amount)}</td><td>${p.txn ? `<button class="lnk" data-act="openEntry" data-id="${esc(p.txn)}">${esc(p.txn)}</button>` : ""}</td><td>${bankPill(p.bank)}</td></tr>`).join("")
     || `<tr><td colspan="5" class="muted">No payments yet.</td></tr>`;
   document.body.insertAdjacentHTML("beforeend", `<div id="shade"></div><div id="drawer">
     <div class="dh"><h3>${esc(x.borrower)} · ${peso(x.principal)} loan</h3>
@@ -966,12 +973,15 @@ async function openLoan(id) {
       <h3 style="font-size:14px;margin:18px 0 6px">Payments</h3>
       <table class="t"><thead><tr><th>#</th><th>Date</th><th class="r">Amount</th><th>Entry</th><th>Bank</th></tr></thead><tbody>${pays}</tbody></table>
       <h3 style="font-size:14px;margin:18px 0 6px">Release</h3>
-      <p class="small" style="margin:0">${x.releaseTxn ? `Logged as <button class="lnk" data-act="findRow" data-q="${esc(x.releaseTxn)}">${esc(x.releaseTxn)}</button> ${bankPill(x.releaseBank)}`
+      <p class="small" style="margin:0">${x.releaseTxn ? `Logged as <button class="lnk" data-act="openEntry" data-id="${esc(x.releaseTxn)}">${esc(x.releaseTxn)}</button> ${bankPill(x.releaseBank)}`
         : "No release entry was found for this loan. It may have been logged under another name or amount."}</p>
+      <h3 style="font-size:14px;margin:18px 0 6px">History</h3>${histHtml(x.history)}
     </div>
     <div class="df"><div class="btns" style="justify-content:flex-end">
+      <button class="btn danger" data-act="voidLoan">Void…</button><button class="btn" data-act="editLoan">Edit…</button>
       ${x.memberId ? `<button class="btn" data-act="goMemberId" data-id="${x.memberId}">Borrower's page</button>` : ""}
-      <button class="btn primary" data-act="closeDrawer">Close</button></div></div></div>`);
+      ${x.status !== "paid" ? `<button class="btn primary" data-act="payLoan" data-id="${x.id}">Record payment</button>` : `<button class="btn primary" data-act="closeDrawer">Close</button>`}</div></div></div>`);
+  S.loan = x;
   $("#shade").addEventListener("click", closeDrawer);
 }
 
@@ -990,7 +1000,7 @@ PAGES.members = async function () {
       <td><b>${esc(m.name)}</b>${m.officer ? ' <span class="pill info">officer</span>' : ""}
         <div class="small muted">${m.kind === "member" ? `${shareTxt(m.shares)} · ${peso(m.savings)}` : plural(m.loans, "loan")}${m.bankNames.length ? " · " + m.bankNames.map(esc).join(", ") : ""}</div></td>
       <td class="r">${m.overdue ? `<span class="pill bad">${peso(m.owed)}</span>` : cents(m.owed) ? `<span class="pill warn">${peso(m.owed)}</span>` : ""}</td></tr>`;
-  content().innerHTML = `<div class="page">${memTabs()}<div class="split">
+  content().innerHTML = `<div class="page"><div class="tabrow">${memTabs()}<button class="btn sm primary" data-act="addMember">+ New member</button></div><div class="split">
     <div class="card"><div class="scroll"><table class="t"><thead><tr><th>Member</th><th class="r">Owes</th></tr></thead><tbody>
       ${mem.map(row).join("")}
       ${non.length ? `<tr class="grp"><td colspan="2">Non-member borrowers</td></tr>${non.map(row).join("")}` : ""}
@@ -1022,21 +1032,27 @@ async function renderCoopMember(id) {
       <div class="card tile"><div class="k">Profit share</div><div class="v num">${peso(sm.profit_share)}</div><div class="d">${cents(sm.incentive) ? `+ ${peso(sm.incentive)} officer incentive` : "&nbsp;"}</div></div>
       <div class="card tile"><div class="k">Loan deductions</div><div class="v num">${money0(sm.loan_deductions)}</div><div class="d">unpaid loan balances</div></div>
       <div class="card tile"><div class="k">Final</div><div class="v num">${peso(sm.final)}</div><div class="d">if the year closed today</div></div></div>` : "";
+  S.mem = m;
   el.innerHTML = `<div class="hd" style="padding-bottom:6px"><h2>${esc(m.name)}</h2>
-      <span class="pill ${m.kind === "member" ? "good" : ""}">${m.kind === "member" ? "Member" : "Non-member"}</span>${m.officer ? ' <span class="pill info">Officer</span>' : ""}</div>
+      <span class="pill ${m.kind === "member" ? "good" : ""}">${m.kind === "member" ? "Member" : "Non-member"}</span>${m.officer ? ' <span class="pill info">Officer</span>' : ""}
+      <div class="right btns">${m.kind === "member" ? `<button class="btn sm primary" data-act="memSavings">+ Savings</button>` : ""}
+        <button class="btn sm" data-act="memLoan">+ Loan</button><button class="btn sm" data-act="editMember">Edit…</button>
+        ${m.kind === "member" ? `<button class="btn sm" data-act="adjustSav" title="Correct a credit with no money behind it">Correct savings…</button>` : ""}</div></div>
     <div class="bd" style="padding-top:6px">
       ${m.note ? `<p class="small muted" style="margin:0 0 10px">${esc(m.note)}</p>` : ""}
       ${tiles}${grid}${loans}
       <h3 style="font-size:14px;margin:18px 0 6px">Names on bank transfers</h3>
       <p class="small" style="margin:0">${m.bankNames.length ? m.bankNames.map(esc).join(", ") : '<span class="muted">None yet.</span>'}
         <button class="lnk" data-act="goNames">Set on the Bank names tab</button></p>
+      <details style="margin-top:14px"><summary class="lnk" style="font-weight:600">History of changes (${m.history.length})</summary><div style="margin-top:8px">${histHtml(m.history, { ids: true })}</div></details>
       <h3 style="font-size:14px;margin:18px 0 6px">Entries · ${plural(m.entries.length, "entry", "entries")}</h3></div>
     <div class="list">${m.entries.map(x => m.statementsReady && x.ref ? rowHtml(x) : plainEntry(x)).join("") || '<div class="empty">No entries.</div>'}</div>`;
 }
 function plainEntry(x) {
   return `<div class="ri"><div class="ri-date">${x.date ? d(x.date) : esc(x.dateRaw || "")}</div><div class="ri-main">
     <div class="ri-title"><span class="dir ${x.dir}">${x.dir.toUpperCase()}</span><span class="t">${esc(x.what)}</span></div>
-    <div class="ri-sub">${x.admin ? "Logged by " + esc(x.admin) : ""}${x.sheetNote ? " · “" + esc(x.sheetNote) + "”" : ""}</div></div>
+    <div class="ri-sub">${x.admin ? "Logged by " + esc(x.admin) : ""}${x.sheetNote ? " · “" + esc(x.sheetNote) + "”" : ""}</div>
+    <div class="ri-links"><button class="ref" data-act="openEntry" data-id="${esc(x.id)}">${ic("sheet", 12)}${x.row ? `Trans row ${x.row}` : `Entry ${esc(x.id)}`}</button></div></div>
     <div class="ri-amt num">${peso(x.amount)}</div><div class="ri-acts"></div></div>`;
 }
 
@@ -1098,6 +1114,22 @@ async function bankNamesPage() {
 async function importFlow() {
   const r = await call("import_preview");
   const c = r.counts;
+  if (r.changes) {
+    modal({
+      title: "Importing again is locked", ok: "Discard my changes and import", danger: true,
+      body: `<p style="margin:0 0 8px"><b>${plural(r.changes, "change")}</b> ${r.changes === 1 ? "was" : "were"} made in Tugma since the workbook was imported.
+          The app is the record now, so importing the workbook again would replace ${r.changes === 1 ? "it" : "them"}.</p>
+        <p class="small muted" style="margin:0 0 8px">Only do this if the changes were a test or a mistake. The current records, with their audit log, are kept in a backup that you can restore on this page.</p>
+        <label class="toggle"><input type="checkbox" id="i-sure"> I understand: replace the records with ${esc(r.workbook)}</label>`,
+      onOk: async () => {
+        if (!$("#i-sure").checked) { toast("Tick the box to confirm.", "bad"); return false; }
+        const res = await call("import_run", true);
+        toast(`Imported. The previous records are in ${res.backup}.`, "good");
+        await refreshBadges(); go("coop");
+      },
+    });
+    return;
+  }
   modal({
     title: `Import ${esc(r.workbook)} into the coop records?`, ok: r.replaces ? "Import again" : "Import",
     body: `<p style="margin:0 0 10px">${plural(c.members, "member")}, ${plural(c.non_members, "non-member borrower")}, ${plural(c.transactions, "entry", "entries")},
@@ -1114,6 +1146,412 @@ async function importFlow() {
   });
   $("#modal").classList.add("wide");
 }
+
+// ------------------------------------------------------------------ who is using the app
+function updateWho() {
+  const b = $("#btn-who"), nb = $("#btn-new");
+  const w = S.who || {};
+  b.classList.toggle("hidden", !w.db);
+  nb.classList.toggle("hidden", !w.db);
+  b.innerHTML = ic("user") + `<span>${w.user ? esc(w.user) + ' <span class="muted">· switch</span>' : "Choose who you are"}</span>`;
+}
+async function loadWho() {
+  try { S.who = await call("who"); } catch (e) { S.who = { db: false }; }
+  updateWho();
+  return S.who;
+}
+async function whoGate(why = "") {
+  const w = await loadWho();
+  if (!w.db) return;
+  modal({
+    title: "Who's using Tugma?", ok: "Continue", cancel: "Just look around",
+    body: `<p style="margin:0 0 10px">${why ? esc(why) + " " : ""}Every change is saved with your name, the date and time, and the reason, in the audit log.</p>
+      <div class="people">${w.users.map(u => `<label class="person"><input type="radio" name="who" value="${u.id}" data-pin="${u.pin ? 1 : 0}"
+        ${u.name === (w.user || w.last) ? "checked" : ""}><span><b>${esc(u.name)}</b><span class="muted small"> · ${esc(u.role)}${u.pin ? " · PIN" : ""}</span></span></label>`).join("")
+        || '<p class="muted small">Nobody is on the list yet. Add yourself below.</p>'}</div>
+      <div id="pin-row" class="hidden"><label class="f">PIN</label><input class="f" id="who-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" style="max-width:120px"></div>
+      <details ${w.users.length ? "" : "open"} style="margin-top:12px"><summary class="lnk">Not on the list? Add yourself</summary>
+        <label class="f">Your name</label><input class="f" id="new-name" autocomplete="off">
+        <label class="f">Role</label><select class="f" id="new-role"><option value="officer">Officer</option><option value="admin">Admin (collects and logs money)</option></select>
+        <label class="f">PIN (optional, 4 digits)</label><input class="f" id="new-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" style="max-width:120px">
+      </details>`,
+    onOk: async () => {
+      const name = $("#new-name").value.trim();
+      if (name) {
+        await call("add_user", name, $("#new-role").value, $("#new-pin").value.trim());
+      } else {
+        const r = document.querySelector("input[name=who]:checked");
+        if (!r) { toast("Choose your name, or add yourself.", "bad"); return false; }
+        await call("sign_in", Number(r.value), $("#who-pin").value.trim());
+      }
+      await loadWho();
+      toast(`Hi ${S.who.user}. Your changes are logged under your name.`, "good");
+      if (S.page) go(S.page);
+    },
+  });
+  const pinShow = () => { const r = document.querySelector("input[name=who]:checked"); $("#pin-row").classList.toggle("hidden", !(r && r.dataset.pin === "1")); };
+  document.querySelectorAll("input[name=who]").forEach(r => r.addEventListener("change", pinShow));
+  pinShow();
+}
+async function needUser() {
+  if (S.who && S.who.user) return true;
+  await whoGate("Choose who you are before changing the records.");
+  return false;
+}
+
+// ------------------------------------------------------------------ forms
+const TODAY = () => new Date().toISOString().slice(0, 10);
+const MONTH_OPTS = (sel) => ["Initial", ...MONTHS_LONG].map((m, i) => `<option value="${i}" ${Number(sel) === i ? "selected" : ""}>${m}</option>`).join("");
+function personOptions(fd, sel, membersOnly = false) {
+  const opt = m => `<option value="${m.id}" ${Number(sel) === m.id ? "selected" : ""}>${esc(m.name)}</option>`;
+  const mem = fd.members.filter(m => m.kind === "member"), non = fd.members.filter(m => m.kind !== "member");
+  return `<option value="">${membersOnly ? "Choose a member…" : "No one in particular"}</option>
+    <optgroup label="Members">${mem.map(opt).join("")}</optgroup>
+    ${membersOnly ? "" : `<optgroup label="Non-members">${non.map(opt).join("")}</optgroup>`}`;
+}
+function reasonField(label = "Why are you changing this?") {
+  return `<label class="f">${label} <span class="muted">(required – goes in the audit log)</span></label>
+    <input class="f" id="f-reason" placeholder="e.g. typo in the amount, confirmed with the member" autocomplete="off">`;
+}
+const ENTRY_KINDS = [
+  ["Savings", "Savings deposit", "A member's savings for a month"],
+  ["Loan Payments", "Loan payment", "A borrower paying back part of a loan"],
+  ["loan", "New loan", "Release a loan (records the money going out too)"],
+  ["Other money in", "Other money in", "Any other money received"],
+  ["Other money out", "Other money out", "Any other money paid out"],
+  ["transfer charges", "Transfer charge", "A bank or e-wallet transfer fee"],
+  ["member", "New member", "Add a member or a non-member borrower"],
+];
+async function newMenu() {
+  if (!await needUser()) return;
+  modal({
+    title: "What are you recording?", ok: "", cancel: "Close",
+    body: `<div class="choices">${ENTRY_KINDS.map(([k, l, dsc]) => `<button class="choice" data-k="${esc(k)}"><b>${l}</b><span class="muted small">${dsc}</span></button>`).join("")}</div>`,
+  });
+  document.querySelectorAll(".choice").forEach(b => b.addEventListener("click", () => {
+    const k = b.dataset.k;
+    closeModal();
+    if (k === "loan") loanForm();
+    else if (k === "member") memberForm();
+    else entryForm({ type: k });
+  }));
+}
+
+async function entryForm({ type, entry = null, memberId = null, loanId = null }) {
+  if (!await needUser()) return;
+  const fd = await call("form_data");
+  const e = entry || {};
+  const t = entry ? entry.type : type;
+  const isSav = t.toLowerCase() === "savings", isPay = t.toLowerCase() === "loan payments";
+  const loans = fd.loans.slice().sort((a, b) => a.borrower.localeCompare(b.borrower));
+  const loanSel = loanId || e.loanId;
+  const date = e.date || TODAY();
+  const body = `
+    ${entry ? `<p class="small muted" style="margin:0 0 6px">${esc(entry.id)} · ${esc(t)}${entry.row ? ` · imported from Trans row ${entry.row}` : " · entered in Tugma"}</p>` : ""}
+    <div class="frow"><div><label class="f">Date</label><input class="f" type="date" id="f-date" value="${esc(date)}"></div>
+      <div><label class="f">Amount (₱)</label><input class="f num" id="f-amount" inputmode="decimal" value="${e.amount ? esc(e.amount) : ""}" placeholder="0.00" autocomplete="off"></div></div>
+    ${isPay ? (entry
+      ? `<label class="f">Loan</label><div class="small">${esc(entry.member)} · loan ${esc(String(entry.loanId))} <span class="muted">(void and re-enter to move it to another loan)</span></div>`
+      : `<label class="f">Loan</label><select class="f" id="f-loan"><option value="">Choose the loan…</option>${loans.map(l =>
+          `<option value="${l.id}" ${Number(loanSel) === l.id ? "selected" : ""}>${esc(l.borrower)} · released ${d(l.released)} · ${peso(l.balance)} left${l.status === "overdue" ? " · overdue" : ""}</option>`).join("")}</select>
+        <div class="small muted" id="f-loanhint" style="margin-top:4px"></div>`)
+    : `<label class="f">${isSav ? "Member" : "Member (optional)"}</label><select class="f" id="f-member">${personOptions(fd, e.memberId || memberId, isSav)}</select>`}
+    ${isSav ? `<div class="frow"><div><label class="f">Savings for</label><select class="f" id="f-month">${MONTH_OPTS(e.month ?? new Date(date).getMonth() + 1)}</select></div>
+      <div><label class="f">Coop year</label><input class="f num" id="f-year" value="${esc(String(e.year || fd.year))}" inputmode="numeric"></div></div>` : ""}
+    <label class="f">Logged by <span class="muted">(who received or paid the money)</span></label>
+    <input class="f" id="f-admin" list="admin-list" value="${esc(e.admin ?? fd.user)}" autocomplete="off"><datalist id="admin-list">${fd.admins.map(a => `<option value="${esc(a)}">`).join("")}</datalist>
+    <label class="f">Note (optional)</label><input class="f" id="f-note" value="${esc(e.note || "")}" autocomplete="off">
+    ${entry ? reasonField() : ""}`;
+  modal({
+    title: entry ? "Edit entry" : { Savings: "Savings deposit", "Loan Payments": "Loan payment" }[t] || t,
+    ok: entry ? "Save changes" : "Record", body,
+    onOk: async () => {
+      const v = id => ($("#" + id) || {}).value;
+      const amt = cleanAmt(v("f-amount"));
+      if (!entry) {
+        const r = await call("add_entry", { type: t, date: v("f-date"), amount: amt, memberId: v("f-member") ? Number(v("f-member")) : null,
+          loanId: v("f-loan") ? Number(v("f-loan")) : null, month: v("f-month"), year: v("f-year"), admin: v("f-admin"), note: v("f-note") });
+        toast(`Recorded as ${r.result}.`, "good");
+      } else {
+        const ch = {};
+        if (v("f-date") !== entry.date) ch.date = v("f-date");
+        if (cents(amt) !== cents(entry.amount)) ch.amount = amt;
+        if ($("#f-member") && String(v("f-member") || "") !== String(entry.memberId || "")) ch.member_id = v("f-member") ? Number(v("f-member")) : null;
+        if ($("#f-month") && Number(v("f-month")) !== Number(entry.month)) ch.month = Number(v("f-month"));
+        if ($("#f-year") && Number(v("f-year")) !== Number(entry.year)) ch.year = Number(v("f-year"));
+        if (v("f-admin") !== (entry.admin || "")) ch.admin = v("f-admin");
+        if (v("f-note") !== (entry.note || "")) ch.note = v("f-note");
+        if (!Object.keys(ch).length) { toast("Nothing was changed.", "bad"); return false; }
+        await call("edit_entry", entry.id, ch, v("f-reason"));
+        toast("Saved. The change is in the audit log.", "good");
+      }
+      await afterChange();
+      if (entry) openEntry(entry.id);
+      else if (loanId) openLoan(loanId);
+    },
+  });
+  const ls = $("#f-loan");
+  if (ls) {
+    const hint = () => { const l = loans.find(x => x.id === Number(ls.value)); $("#f-loanhint").textContent = l ? `${peso(l.instalment)} a month · ${peso(l.balance)} left` : "";
+      if (l && !$("#f-amount").value) $("#f-amount").value = cents(l.instalment) <= cents(l.balance) ? l.instalment : l.balance; };
+    ls.addEventListener("change", hint); hint();
+  }
+  const dt = $("#f-date"), mo = $("#f-month");
+  if (dt && mo && !entry) dt.addEventListener("change", () => { if (dt.value) mo.value = String(new Date(dt.value).getMonth() + 1); });
+}
+
+async function loanForm(loan = null, memberId = null) {
+  if (!await needUser()) return;
+  const fd = await call("form_data");
+  const l = loan || {};
+  const rate = loan ? Number(loan.rate) / 100 : 0.05;
+  modal({
+    title: loan ? "Edit loan" : "New loan", ok: loan ? "Save changes" : "Release loan",
+    body: `
+      <label class="f">Borrower</label>
+      ${loan ? `<select class="f" id="l-member">${personOptions(fd, l.memberId)}</select>`
+        : `<select class="f" id="l-member">${personOptions(fd, memberId).replace("No one in particular", "Choose…")}<option value="new">+ Someone new…</option></select>
+           <div id="l-newrow" class="hidden"><div class="frow"><div><label class="f">New borrower's name</label><input class="f" id="l-newname" autocomplete="off"></div>
+             <div><label class="f">They are</label><select class="f" id="l-kind"><option value="non-member">a non-member</option><option value="member">a member</option></select></div></div></div>`}
+      <div class="frow"><div><label class="f">Released on</label><input class="f" type="date" id="l-date" value="${esc(l.released || TODAY())}"></div>
+        <div><label class="f">Principal (₱)</label><input class="f num" id="l-principal" inputmode="decimal" value="${esc(l.principal || "")}" placeholder="0.00" autocomplete="off"></div></div>
+      <div class="frow"><div><label class="f">Term (months, paid monthly)</label><input class="f num" id="l-term" inputmode="numeric" value="${esc(String(l.term || ""))}" placeholder="e.g. 3"></div>
+        <div><label class="f">Transfer charge (₱, optional)</label><input class="f num" id="l-charge" inputmode="decimal" value="${cents(l.charge || "0") ? esc(l.charge) : ""}" placeholder="0.00"></div></div>
+      <div class="calc" id="l-calc"></div>
+      ${loan ? "" : `<label class="toggle"><input type="checkbox" id="l-release" checked> Also record the release (money out) as an entry</label>
+        <label class="f">Logged by</label><input class="f" id="l-admin" list="admin-list2" value="${esc(fd.user)}" autocomplete="off"><datalist id="admin-list2">${fd.admins.map(a => `<option value="${esc(a)}">`).join("")}</datalist>`}
+      <label class="f">Note (optional)</label><input class="f" id="l-note" value="${esc(l.note || "")}" autocomplete="off">
+      ${loan ? reasonField() : ""}`,
+    onOk: async () => {
+      const v = id => ($("#" + id) || {}).value;
+      if (!loan) {
+        const who = v("l-member");
+        const r = await call("add_loan", { released: v("l-date"), principal: cleanAmt(v("l-principal")), term: v("l-term"), charge: cleanAmt(v("l-charge")) || "0",
+          memberId: who && who !== "new" ? Number(who) : null, newBorrower: who === "new" ? v("l-newname") : "", kind: v("l-kind"),
+          releaseEntry: $("#l-release").checked, admin: v("l-admin"), note: v("l-note") });
+        toast("Loan recorded.", "good");
+        await afterChange();
+        openLoan(r.result);
+      } else {
+        const ch = {};
+        if (v("l-date") !== loan.released) ch.released = v("l-date");
+        if (cents(cleanAmt(v("l-principal"))) !== cents(loan.principal)) ch.principal = cleanAmt(v("l-principal"));
+        if (Number(v("l-term")) !== loan.term) ch.term = Number(v("l-term"));
+        if (cents(cleanAmt(v("l-charge")) || "0") !== cents(loan.charge)) ch.charge = cleanAmt(v("l-charge")) || "0";
+        if (v("l-member") && Number(v("l-member")) !== loan.memberId) ch.member_id = Number(v("l-member"));
+        if (v("l-note") !== (loan.note || "")) ch.note = v("l-note");
+        if (!Object.keys(ch).length) { toast("Nothing was changed.", "bad"); return false; }
+        await call("edit_loan", loan.id, ch, v("f-reason"));
+        toast("Saved. The change is in the audit log.", "good");
+        await afterChange();
+        openLoan(loan.id);
+      }
+    },
+  });
+  $("#modal").classList.add("wide");
+  const calc = () => {
+    const p = cents(cleanAmt($("#l-principal").value)), t = parseInt($("#l-term").value, 10) || 0, c = cents(cleanAmt($("#l-charge").value) || "0");
+    if (!p || !t) { $("#l-calc").innerHTML = '<span class="muted small">Type the principal and term to see the interest and instalments.</span>'; return; }
+    const interest = Math.round(p * rate * t), total = p + interest + c;
+    $("#l-calc").innerHTML = `<span>Interest ${(rate * 100).toLocaleString()}% × ${t} mo = <b>${pesoC(interest)}</b></span>
+      <span>Total <b>${pesoC(total)}</b></span><span>${t} × <b>${pesoC(Math.round(total / t))}</b> a month</span>`;
+  };
+  ["l-principal", "l-term", "l-charge"].forEach(id => $("#" + id).addEventListener("input", calc));
+  calc();
+  const sel = $("#l-member");
+  if (!loan) sel.addEventListener("change", () => $("#l-newrow").classList.toggle("hidden", sel.value !== "new"));
+}
+
+async function memberForm(m = null) {
+  if (!await needUser()) return;
+  modal({
+    title: m ? `Edit ${esc(m.name)}` : "New member", ok: m ? "Save changes" : "Add",
+    body: `<label class="f">Name</label><input class="f" id="m-name" value="${esc(m ? m.name : "")}" autocomplete="off">
+      <div class="frow"><div><label class="f">They are</label><select class="f" id="m-kind">
+          <option value="member" ${!m || m.kind === "member" ? "selected" : ""}>a member (has savings and shares)</option>
+          <option value="non-member" ${m && m.kind !== "member" ? "selected" : ""}>a non-member (borrows only)</option></select></div>
+        <div><label class="f">Shares</label><input class="f num" id="m-shares" inputmode="decimal" value="${esc(m ? String(Number(m.shares)) : "1")}"></div></div>
+      <label class="toggle"><input type="checkbox" id="m-officer" ${m && m.officer ? "checked" : ""}> Officer (shares the officer incentive)</label>
+      <label class="f">Note (optional)</label><input class="f" id="m-note" value="${esc(m ? m.note || "" : "")}" autocomplete="off">
+      ${m ? `${reasonField()}<p class="small muted" style="margin:8px 0 0">A new name is also changed on their entries and loans. Shares and officers change the profit share for everyone.</p>` : ""}`,
+    onOk: async () => {
+      const v = id => $("#" + id).value;
+      if (!m) {
+        const r = await call("add_member", { name: v("m-name"), kind: v("m-kind"), shares: v("m-shares"), officer: $("#m-officer").checked, note: v("m-note") });
+        toast("Added.", "good");
+        S.memberId = r.result;
+        await afterChange();
+        if (S.page !== "members") go("members", { memTab: "list", memberId: r.result });
+      } else {
+        const ch = {};
+        if (v("m-name").trim() !== m.name) ch.name = v("m-name");
+        if (v("m-kind") !== m.kind) ch.kind = v("m-kind");
+        if (Number(v("m-shares")) !== Number(m.shares)) ch.shares = v("m-shares");
+        if ($("#m-officer").checked !== !!m.officer) ch.officer = $("#m-officer").checked;
+        if (v("m-note") !== (m.note || "")) ch.note = v("m-note");
+        if (!Object.keys(ch).length) { toast("Nothing was changed.", "bad"); return false; }
+        await call("edit_member", m.id, ch, v("f-reason"));
+        toast("Saved. The change is in the audit log.", "good");
+        await afterChange();
+      }
+    },
+  });
+}
+
+async function adjustForm(m) {
+  if (!await needUser()) return;
+  modal({
+    title: `Correct ${esc(m.name)}'s savings`, ok: "Save correction",
+    body: `<p class="small" style="margin:0 0 6px">Use this only for a credit with no money behind it, for example a mistake carried over from the sheet.
+        For money the member paid, record a <b>Savings deposit</b> instead, so it can be checked against the bank.</p>
+      <div class="frow"><div><label class="f">Month</label><select class="f" id="a-month">${MONTH_OPTS(new Date().getMonth() + 1)}</select></div>
+        <div><label class="f">Coop year</label><input class="f num" id="a-year" value="${esc(String(m.year))}" inputmode="numeric"></div>
+        <div><label class="f">Change (₱, minus to reduce)</label><input class="f num" id="a-amount" inputmode="decimal" placeholder="-500.00" autocomplete="off"></div></div>
+      ${reasonField("Why?")}`,
+    onOk: async () => {
+      await call("adjust_savings", m.id, Number($("#a-year").value), Number($("#a-month").value), cleanAmt($("#a-amount").value), $("#f-reason").value);
+      toast("Saved. The correction is in the audit log.", "good");
+      await afterChange();
+    },
+  });
+  $("#modal").classList.add("wide");
+}
+
+function voidForm({ what, detail, onVoid }) {
+  return needUser().then(ok => ok && modal({
+    title: `Void this ${what}?`, ok: "Void", danger: true,
+    body: `<p style="margin:0 0 8px">${detail}</p>
+      <p class="small muted" style="margin:0">Voiding takes it out of every total but keeps it, marked as voided with your reason. Nothing is deleted.</p>
+      ${reasonField("Why is it being voided?")}`,
+    onOk: async () => { await onVoid($("#f-reason").value); toast("Voided. It's kept in the audit log.", "good"); await afterChange(); },
+  }));
+}
+
+// ------------------------------------------------------------------ change history (audit entries)
+const ACTION_TXT = { add: "Added", edit: "Changed", void: "Voided", adjust: "Corrected", link: "Linked", import: "Imported",
+  upgrade: "Upgraded", pin: "PIN changed", "pin cleared": "PIN cleared" };
+function histHtml(list, opts = {}) {
+  if (!list || !list.length) return '<p class="muted small" style="margin:0">No changes recorded.</p>';
+  return `<ol class="hist">${list.map(h => `<li class="h-${esc(h.action)}">
+    <div class="h-top"><b>${esc(ACTION_TXT[h.action] || h.action)}</b> ${esc(h.what)}${opts.ids ? ` <span class="muted">${esc(h.entityId)}</span>` : ""}
+      <span class="muted small"> · ${esc(h.user)} · ${d(h.at.slice(0, 10))} ${esc(h.at.slice(11, 16))}</span></div>
+    ${h.reason ? `<div class="h-why">“${esc(h.reason)}”</div>` : ""}
+    ${h.changes.length && h.action !== "import" && h.action !== "upgrade" ? `<table class="h-ch">${h.changes.map(c => `<tr><td>${esc(c.field)}</td>
+      <td>${h.action === "add" ? "" : `<s>${esc(c.from || "–")}</s> → `}${esc(c.to || "–")}</td></tr>`).join("")}</table>` : ""}
+    ${h.action === "import" || h.action === "upgrade" ? `<div class="small muted">${esc(h.changes.map(c => c.field + ": " + c.to).join(" · "))}</div>` : ""}
+  </li>`).join("")}</ol>`;
+}
+
+// ------------------------------------------------------------------ one entry
+async function openEntry(id) {
+  const x = await call("entry", id);
+  closeDrawer();
+  S.entry = x;
+  const src = x.row ? `Imported from Trans row ${x.row}` : "Entered in Tugma";
+  document.body.insertAdjacentHTML("beforeend", `<div id="shade"></div><div id="drawer">
+    <div class="dh"><h3>${esc(x.type)} · ${peso(x.amount)}</h3>
+      <div>${x.voided ? '<span class="pill bad">Voided</span> ' : ""}<span class="dir ${x.dir}">${x.dir.toUpperCase()}</span>
+        <span class="muted small">${esc(x.id)} · ${src}</span> ${bankPill(x.bank)}</div></div>
+    <div class="db" style="padding:16px 22px">
+      ${x.voided ? `<div class="gap missing" style="margin-bottom:12px"><div class="txt"><b>Voided:</b> ${esc(x.voided)}</div></div>` : ""}
+      <table class="kv">
+        <tr><td>Date</td><td class="amt">${x.date ? d(x.date) : esc(x.dateRaw || "–")}</td></tr>
+        <tr><td>Amount</td><td class="amt num">${peso(x.amount)} ${x.dir === "in" ? "in" : "out"}</td></tr>
+        <tr><td>Member</td><td class="amt">${x.memberId ? `<button class="lnk" data-act="goMemberId" data-id="${x.memberId}">${esc(x.member)}</button>` : esc(x.member || "–")}</td></tr>
+        ${x.month !== null && x.month !== undefined ? `<tr><td>Savings for</td><td class="amt">${["Initial", ...MONTHS_LONG][x.month]} ${esc(String(x.year))}</td></tr>` : ""}
+        ${x.loanId ? `<tr><td>Loan</td><td class="amt"><button class="lnk" data-act="openLoan" data-id="${x.loanId}">Open the loan</button></td></tr>` : ""}
+        <tr><td>Logged by</td><td class="amt">${esc(x.admin || "–")}</td></tr>
+        ${x.note ? `<tr><td>Note</td><td class="amt">${esc(x.note)}</td></tr>` : ""}
+      </table>
+      ${x.match ? `<h3 style="font-size:14px;margin:18px 0 6px">In the bank</h3>${x.match.partners && x.match.partners.length
+        ? x.match.partners.map(p => miniHtml(p)).join("") : `<p class="small muted" style="margin:0">${esc(x.match.statusText)}</p>`}` : ""}
+      <h3 style="font-size:14px;margin:18px 0 6px">History</h3>${histHtml(x.history)}
+    </div>
+    <div class="df"><div class="btns" style="justify-content:flex-end">
+      ${x.voided ? "" : `<button class="btn danger" data-act="voidEntry">Void…</button>
+        ${x.type.toLowerCase() === "loans" && x.loanId ? `<button class="btn" data-act="openLoan" data-id="${x.loanId}">Edit on the loan</button>` : `<button class="btn" data-act="editEntry">Edit…</button>`}`}
+      <button class="btn primary" data-act="closeDrawer">Close</button></div></div></div>`);
+  $("#shade").addEventListener("click", closeDrawer);
+}
+
+// ------------------------------------------------------------------ entries page
+const ENTRY_SHOW = [["active", "Current"], ["app", "Entered in Tugma"], ["edited", "Changed"], ["voided", "Voided"], ["all", "All"]];
+PAGES.entries = async function () {
+  S.ef = S.ef || { show: "active" };
+  const res = await call("entries", S.ef);
+  if (res.noDb) { setTitle("Entries", ""); content().innerHTML = noDbHtml("Entries are the coop's money in and out."); return; }
+  setTitle("Entries", "Every peso in and out · imported from the workbook or entered in Tugma");
+  const rows = res.entries;
+  const tin = rows.filter(x => x.dir === "in" && !x.voided).reduce((t, x) => t + cents(x.amount), 0);
+  const tout = rows.filter(x => x.dir === "out" && !x.voided).reduce((t, x) => t + cents(x.amount), 0);
+  content().innerHTML = `<div class="page">
+    <div class="fbar" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
+      <div class="seg">${ENTRY_SHOW.map(([k, l]) => `<button class="${S.ef.show === k ? "on" : ""}" data-act="eshow" data-v="${k}">${l}</button>`).join("")}</div>
+      <select class="f" id="e-type" style="max-width:190px"><option value="">Any type</option>${res.types.map(t => `<option ${S.ef.type === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>
+      <input class="f" type="date" id="e-from" value="${esc(S.ef.from || "")}" style="max-width:150px" title="From">
+      <input class="f" type="date" id="e-to" value="${esc(S.ef.to || "")}" style="max-width:150px" title="To">
+      <input class="f" id="e-q" placeholder="Name, amount, note, id…" value="${esc(S.ef.q || "")}" style="max-width:220px">
+      <div class="grow"></div><button class="btn primary" data-act="newEntry">+ New</button></div>
+    <div class="card"><div class="lhd"><div class="lt"><h2>${ENTRY_SHOW.find(s => s[0] === S.ef.show)[1]} entries</h2>
+      <span class="lcount">${plural(res.total, "entry", "entries")}${res.total > rows.length ? ` (first ${rows.length} shown)` : ""} · ${pesoC(tin)} in · ${pesoC(tout)} out</span></div></div>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Date</th><th>Type</th><th>Member</th><th class="r">In</th><th class="r">Out</th>
+        <th>Logged by</th><th>Source</th>${res.statementsReady ? "<th>Bank</th>" : ""}<th></th></tr></thead><tbody>
+      ${rows.map(x => `<tr class="click ${x.voided ? "voided" : ""}" data-act="openEntry" data-id="${esc(x.id)}">
+        <td>${x.date ? d(x.date) : esc(x.dateRaw || "")}</td><td>${esc(x.type)}</td><td><b>${esc(x.member || "")}</b>${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ""}</td>
+        <td class="r num">${x.dir === "in" ? peso(x.amount) : ""}</td><td class="r num">${x.dir === "out" ? peso(x.amount) : ""}</td>
+        <td>${esc(x.admin || "")}</td><td class="small muted">${x.row ? `Trans row ${x.row}` : esc(x.id)}</td>
+        ${res.statementsReady ? `<td>${bankPill(x.bank)}</td>` : ""}
+        <td>${x.voided ? '<span class="pill bad">voided</span>' : x.edited ? '<span class="pill info">changed</span>' : x.source === "app" ? '<span class="pill good">new</span>' : ""}</td></tr>`).join("")
+        || `<tr><td colspan="9" class="muted">No entries here.</td></tr>`}
+      </tbody></table></div></div></div>`;
+  const upd = (k, v) => { S.ef[k] = v; clearTimeout(S.eTimer); S.eTimer = setTimeout(() => PAGES.entries().then(() => { if (k === "q") { const i = $("#e-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }), k === "q" ? 300 : 0); };
+  $("#e-type").addEventListener("change", e => upd("type", e.target.value));
+  $("#e-from").addEventListener("change", e => upd("from", e.target.value));
+  $("#e-to").addEventListener("change", e => upd("to", e.target.value));
+  $("#e-q").addEventListener("input", e => upd("q", e.target.value));
+};
+
+// ------------------------------------------------------------------ audit log page
+PAGES.audit = async function () {
+  S.af = S.af || {};
+  const res = await call("audit_log", S.af);
+  if (res.noDb) { setTitle("Audit log", ""); content().innerHTML = noDbHtml("The audit log records every change to the coop records."); return; }
+  const c = res.check;
+  setTitle("Audit log", "Every change to the coop records: who, when, what and why");
+  const problems = [];
+  const REC = { transactions: "entry", loans: "loan", loan_payments: "loan payment", savings_credits: "savings credit", members: "member", users: "person" };
+  const recs = l => l.slice(0, 8).map(k => { const [t, i] = k.split(":"); return `${REC[t] || t} ${esc(i)}`; }).join(", ") + (l.length > 8 ? "…" : "");
+  const are = n => n === 1 ? "record" : "records";
+  if (c.broken) problems.push(`The log itself was changed from entry ${c.broken.id || "?"}${c.broken.at ? ` (${esc(c.broken.at.replace("T", " "))})` : ""} onwards${c.broken.note ? `: ${esc(c.broken.note)}` : ""}.`);
+  if (c.changed.length) problems.push(`${c.changed.length} ${are(c.changed.length)} ${c.changed.length === 1 ? "differs" : "differ"} from the last logged version: ${recs(c.changed)}`);
+  if (c.unknown.length) problems.push(`${c.unknown.length} ${are(c.unknown.length)} appeared without a log entry: ${recs(c.unknown)}`);
+  if (c.missing.length) problems.push(`${c.missing.length} ${are(c.missing.length)} disappeared: ${recs(c.missing)}`);
+  const integrity = `<div class="card"><div class="hd"><h2>Is the log intact?</h2></div><div class="bd">
+    ${c.ok ? `<p style="margin:0"><span class="pill good">✓ Intact</span> All ${plural(c.entries, "change")} check out, and every record matches its last logged version.</p>`
+      : `<div class="gap missing"><div class="txt"><b>Something was changed outside Tugma.</b><ul style="margin:6px 0 0 18px;padding:0">${problems.map(p => `<li>${p}</li>`).join("")}</ul>
+        <div class="small" style="margin-top:6px">Restore the most recent backup from before this (Files page), or ask whoever has the file what they changed.</div></div></div>`}
+    <p class="small muted" style="margin:10px 0 0">Fingerprint <b class="num" style="letter-spacing:.5px">${esc(c.fingerprint)}</b>.
+      Each change is chained to the one before it, so editing the file outside the app shows up here. Note the fingerprint down now and then, or share it in the group chat:
+      if the log were ever rebuilt from scratch, it wouldn't match. <button class="lnk" data-act="copyFp" data-fp="${esc(c.fingerprint)}">Copy</button></p></div></div>`;
+  const sel = (id, label, opts, cur, fmt = x => x) => `<select class="f" id="${id}" style="max-width:180px"><option value="">${label}</option>${opts.map(o => `<option value="${esc(o)}" ${cur === o ? "selected" : ""}>${esc(fmt(o))}</option>`).join("")}</select>`;
+  const WHAT = { transactions: "Entries", loans: "Loans", loan_payments: "Loan payments", savings_credits: "Savings credits", members: "Members", users: "People", records: "All records" };
+  content().innerHTML = `<div class="page">${integrity}
+    <div class="fbar" style="margin:4px 0 12px;flex-wrap:wrap;gap:8px">
+      ${sel("a-user", "Anyone", res.users, S.af.user)}
+      ${sel("a-action", "Any change", res.actions, S.af.action, a => ACTION_TXT[a] || a)}
+      ${sel("a-entity", "Anything", Object.keys(WHAT), S.af.entity, k => WHAT[k])}
+      <input class="f" type="date" id="a-from" value="${esc(S.af.from || "")}" style="max-width:150px">
+      <input class="f" type="date" id="a-to" value="${esc(S.af.to || "")}" style="max-width:150px">
+      <input class="f" id="a-q" placeholder="Id, reason, name, amount…" value="${esc(S.af.q || "")}" style="max-width:220px"></div>
+    <div class="card"><div class="lhd"><div class="lt"><h2>Changes</h2><span class="lcount">${plural(res.total, "change")}, newest first</span></div></div>
+      <div class="bd">${histHtml(res.entries, { ids: true })}
+      ${res.total > res.offset + res.entries.length || res.offset ? `<div class="btns" style="margin-top:12px">
+        ${res.offset ? `<button class="btn sm" data-act="apage" data-o="${Math.max(res.offset - 200, 0)}">← Newer</button>` : ""}
+        ${res.total > res.offset + res.entries.length ? `<button class="btn sm" data-act="apage" data-o="${res.offset + 200}">Older →</button>` : ""}</div>` : ""}</div></div></div>`;
+  const upd = (k, v) => { S.af[k] = v; S.af.offset = 0; clearTimeout(S.aTimer); S.aTimer = setTimeout(() => PAGES.audit().then(() => { if (k === "q") { const i = $("#a-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }), k === "q" ? 300 : 0); };
+  [["a-user", "user"], ["a-action", "action"], ["a-entity", "entity"], ["a-from", "from"], ["a-to", "to"]].forEach(([id, k]) => $("#" + id).addEventListener("change", e => upd(k, e.target.value)));
+  $("#a-q").addEventListener("input", e => upd("q", e.target.value));
+};
 
 // ------------------------------------------------------------------ search
 PAGES.search = async function () {
@@ -1166,12 +1604,25 @@ PAGES.help = async function () {
       <li><b>Coop summary</b>: savings, loan profit, the officer incentive, share per head, cash on hand and each member's payout if the year closed today.</li>
       <li><b>Loans</b>: every loan with its schedule (term in months, paid monthly, 5% interest a month), what's been paid and what's overdue.</li>
       <li><b>Members</b>: each member's savings by month, loans, profit share and entries, and the names their transfers come from.</li>
+      <li><b>Entries</b>: every peso in and out, to find, open, correct or void.</li>
       <li><b>Bank matching</b>: every entry lined up with the bank statements, with whatever doesn't match.</li>
+      <li><b>Audit log</b>: every change to the records, with who made it, when and why.</li>
     </ul>
     <h3 style="font-size:15px">Moving off the spreadsheet</h3>
-    <p>On the <b>Files</b> page, <b>Import the workbook</b> copies the Trans, Savings and Loans sheets into the app (the Bank Accounts and Final sheets are never read).
+    <p>On the <b>Files</b> page, <b>Import the workbook</b> copies the Trans, Savings and Loans sheets into the app once (the Bank Accounts and Final sheets are never read).
       A report shows anything that doesn't add up first. Share per head is worked out from the members' shares and the number of officers,
-      not typed-in numbers. Until entering new records in the app is added, import again whenever the workbook changes.</p>
+      not typed-in numbers. From then on, record everything in Tugma. Once anything has been changed in the app, importing again is locked, so the workbook can't overwrite your work.</p>
+    <h3 style="font-size:15px">Recording and correcting</h3>
+    <ul class="help-list">
+      <li><b>+ New</b> (top right) records a savings deposit, a loan payment, a new loan, other money in or out, or a new member.
+        Linked records move together: a savings deposit also credits that member's month, a payment goes on the loan, and a new loan records the money going out.</li>
+      <li>To correct something, open it (any entry, loan or member) and choose <b>Edit</b>. You must say why. The old and new values are kept.</li>
+      <li>Something that shouldn't be there is <b>voided</b>, never deleted: it stops counting but stays visible, with the reason.</li>
+    </ul>
+    <h3 style="font-size:15px">Who did what: the audit log</h3>
+    <p>When the app opens, choose your name (a 4-digit PIN is optional). Every change is saved with your name, the time and the reason in the <b>Audit log</b>.
+      Each change is chained to the one before it, so if anyone edits the database file outside the app, the Audit log and the Coop summary say so.
+      The log's <b>fingerprint</b> changes with every change. Sharing it now and then (for example in the group chat) means even a rebuilt log would be noticed.</p>
     <h3 style="font-size:15px">How it matches</h3>
     <ol class="help-list">
       <li><b>Your own matches</b> always come first.</li>
@@ -1240,7 +1691,7 @@ async function openMatch(id) {
         <input type="checkbox" ${sel.has(y.id) ? "checked" : ""}>
         <span class="small">${d(y.date)}</span>
         <span>${y.side === "bank" ? `<b>${esc(y.name || y.what)}</b><div class="small muted">bank · ${esc(y.what)}</div>`
-          : `<b>${esc(y.name || "(no member)")}</b> · ${esc(y.what)}<div class="small muted">sheet row ${y.row}${y.admin ? " · " + esc(y.admin) : ""}</div>`}
+          : `<b>${esc(y.name || "(no member)")}</b> · ${esc(y.what)}<div class="small muted">${y.row ? "sheet row " + y.row : "entry " + esc(y.id)}${y.admin ? " · " + esc(y.admin) : ""}</div>`}
           ${busy ? `<span class="pill" style="margin-top:3px">${esc(y.statusText)} already</span>` : ""}</span>
         <span class="num"><b>${peso(y.amount)}</b></span></label>`;
     }).join("") : `<div class="empty">Nothing close. Try searching by name or amount.</div>`;
@@ -1267,14 +1718,20 @@ async function openMatch(id) {
 function closeDrawer() { $("#drawer")?.remove(); $("#shade")?.remove(); }
 
 // ------------------------------------------------------------------ modal
-function modal({ title, body, ok = "Save", onOk }) {
+function modal({ title, body, ok = "Save", onOk, cancel = "Cancel", danger = false }) {
   closeModal();
   document.body.insertAdjacentHTML("beforeend", `<div id="mshade"></div><div id="modal">
     <div class="mh"><h3>${title}</h3></div><div class="mb">${body}</div>
-    <div class="mf"><button class="btn" id="m-cancel">Cancel</button><button class="btn primary" id="m-ok">${ok}</button></div></div>`);
+    <div class="mf"><button class="btn" id="m-cancel">${cancel}</button>${ok ? `<button class="btn primary ${danger ? "danger-solid" : ""}" id="m-ok">${ok}</button>` : ""}</div></div>`);
   $("#mshade").addEventListener("click", closeModal);
   $("#m-cancel").addEventListener("click", closeModal);
-  $("#m-ok").addEventListener("click", async () => { try { if (await onOk() !== false) closeModal(); } catch (e) { /* shown */ } });
+  let busy = false;
+  if (ok) $("#m-ok").addEventListener("click", async () => {
+    if (busy) return;                 // no double-recording on a double click
+    busy = true; $("#m-ok").disabled = true;
+    try { if (await onOk() !== false) closeModal(); } catch (e) { /* shown */ }
+    busy = false; const b = $("#m-ok"); if (b) b.disabled = false;
+  });
   const first = $("#modal input, #modal textarea");
   if (first) first.focus();
   $("#modal").addEventListener("keydown", e => { if (e.key === "Enter" && e.target.tagName === "INPUT") $("#m-ok").click(); if (e.key === "Escape") closeModal(); });
@@ -1524,6 +1981,27 @@ const ACTS = {
     if (!r.ok) toast("That statement isn't in the workspace any more.", "bad");
   },
   openWb: () => call("open_workbook"),
+  // records & audit
+  who: () => whoGate(),
+  newEntry: () => newMenu(),
+  newLoan: () => loanForm(),
+  openEntry: el => openEntry(el.dataset.id),
+  editEntry: () => entryForm({ entry: S.entry }),
+  voidEntry: () => voidForm({ what: "entry", detail: `${esc(S.entry.type)} · ${peso(S.entry.amount)} · ${esc(S.entry.member || "")} on ${d(S.entry.date)}${S.entry.type.toLowerCase() === "savings" ? ". The member's savings credit is voided with it." : S.entry.type.toLowerCase() === "loan payments" ? ". The payment is taken off the loan." : "."}`,
+    onVoid: async r => { await call("void_entry", S.entry.id, r); const id = S.entry.id; closeDrawer(); openEntry(id); } }),
+  editLoan: () => loanForm(S.loan),
+  voidLoan: () => voidForm({ what: "loan", detail: `${esc(S.loan.borrower)} · ${peso(S.loan.principal)} released ${d(S.loan.released)}. Its release entry is voided with it. A loan with payments can't be voided: void the wrong payments first.`,
+    onVoid: async r => { await call("void_loan", S.loan.id, r); closeDrawer(); } }),
+  payLoan: el => { closeDrawer(); entryForm({ type: "Loan Payments", loanId: Number(el.dataset.id) }); },
+  addMember: () => memberForm(),
+  editMember: () => memberForm(S.mem),
+  adjustSav: () => adjustForm(S.mem),
+  memSavings: () => entryForm({ type: "Savings", memberId: S.mem.id }),
+  memLoan: () => loanForm(null, S.mem.id),
+  eshow: el => { S.ef.show = el.dataset.v; PAGES.entries(); },
+  apage: el => { S.af.offset = Number(el.dataset.o); PAGES.audit().then(() => content().scrollTo(0, 0)); },
+  copyFp: async el => { await call("copy_text", `Tugma audit log fingerprint ${el.dataset.fp} (${new Date().toLocaleString()})`); toast("Fingerprint copied."); },
+  goAudit: () => go("audit"),
 };
 document.addEventListener("click", e => {
   const el = e.target.closest("[data-act]");
@@ -1538,11 +2016,14 @@ $("#btn-export").addEventListener("click", async () => {
   toast(`Saved ${r.name} in the workspace folder.`, "good");
 });
 $("#btn-folder").addEventListener("click", () => call("reveal_folder"));
+$("#btn-who").addEventListener("click", () => whoGate());
+$("#btn-new").addEventListener("click", () => newMenu());
 
 function showMsgs(r) { (r?.messages || []).forEach(m => toast(m.text, m.ok ? "good" : "bad")); }
 async function afterChange() {
   const y = content().scrollTop;
   await refreshBadges();
+  await loadWho();
   await go(S.page);
   content().scrollTop = y;
 }
@@ -1560,6 +2041,8 @@ window.app = {
 // ------------------------------------------------------------------ start
 async function start() {
   await refreshBadges();
+  const w = await loadWho();
+  if (w.db && !w.user) whoGate();
   const f = S.files;
   go(f && f.coop && f.coop.db ? "coop" : f && f.ready && !f.periods.some(p => p.status === "missing") ? "matching" : "files");
 }

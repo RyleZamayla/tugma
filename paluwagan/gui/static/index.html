@@ -13,13 +13,16 @@
     <button class="nav" data-page="coop"><span class="ico"></span>Coop summary</button>
     <button class="nav" data-page="loans"><span class="ico"></span>Loans<span class="badge hidden" id="b-loans"></span></button>
     <button class="nav" data-page="members"><span class="ico"></span>Members</button>
+    <button class="nav" data-page="entries"><span class="ico"></span>Entries</button>
     <button class="nav" data-page="matching"><span class="ico"></span>Bank matching<span class="badge hidden" id="b-match"></span></button>
     <button class="nav" data-page="search"><span class="ico"></span>Search &amp; filter</button>
     <button class="nav" data-page="files"><span class="ico"></span>Files<span class="badge hidden" id="b-files"></span></button>
+    <button class="nav" data-page="audit"><span class="ico"></span>Audit log</button>
     <button class="nav" data-page="help"><span class="ico"></span>How it works</button>
   </nav>
   <div class="grow"></div>
   <div class="foot">
+    <button id="btn-who" class="hidden"></button>
     <button id="btn-export">⬇︎ Export to Excel</button>
     <button id="btn-folder">Open workspace folder</button>
   </div>
@@ -28,6 +31,7 @@
   <header id="top">
     <div><h1 id="title">Tugma</h1><div class="sub" id="subtitle"></div></div>
     <div class="grow"></div>
+    <button class="btn primary hidden" id="btn-new">+ New</button>
     <input id="q" type="search" placeholder="Search names, amounts, dates…  e.g. juan 5000" autocomplete="off">
   </header>
   <div id="content"><div class="loading">Loading…</div></div>

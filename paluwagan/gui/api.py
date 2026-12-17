@@ -4,6 +4,7 @@ Money leaves Python as strings (exact Decimal text); the page only formats it.
 """
 from __future__ import annotations
 
+import json
 import re
 import sys
 import threading
@@ -13,12 +14,14 @@ from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from .. import audit
 from ..bank import BankTxn
 from ..coverage import parse_unavailable, periods, unavailable_reason
 from ..evidence import Explainer
 from ..coop import coop_summary, loan_views, member_statement
 from ..crosscheck import same_person
 from ..ledger import LedgerEntry
+from ..records import ENTRY_TYPES, RecordError, Records, pin_ok
 from .. import desktop
 from ..desktop import copy_text, open_path
 from ..recon import (BANK_ONLY_KINDS, MERCHANT_PERSONAL, Match, fund_position, gap_breakdown, holder_summary,
@@ -105,6 +108,8 @@ class Api:
         self._window = None
         self._lock = threading.RLock()
         self._error = ""
+        self._names: dict = {}
+        self._user = ""        # who is using the app (chosen on open); stamped on every change
 
     # ------------------------------------------------------------------ helpers
     def _safe(fn):  # noqa: N805 – decorator
@@ -226,8 +231,9 @@ class Api:
             "note": self._ws.state.notes.get(l.id, ""),
             "reason": self._r.ignored_ledger.get(l.id, "") or (
                 unavailable_reason(l.date, self._unav) if st == "unavailable" else ""),
-            "ref": {"sheet": self._ws.sheet, "row": l.row, "checked": l.checked,
-                    "text": f"{self._label}, {self._ws.sheet} row {l.row} (cells A{l.row}:J{l.row}): "
+            "ref": {"sheet": self._ws.sheet, "row": l.row, "checked": l.checked, "entry": l.id,
+                    "text": (f"{self._label}, {self._ws.sheet} row {l.row} (cells A{l.row}:J{l.row}): " if l.row
+                             else f"Tugma entry {l.id}: ") +
                             f"{l.date_raw or iso(l.date)} · {l.type} · {l.member} · "
                             f"{'deposit' if l.direction == 'in' else 'withdrawal'} {money(l.amount)}"
                             f"{' · logged by ' + l.admin if l.admin else ''}"
@@ -867,11 +873,15 @@ class Api:
         except FileNotFoundError:
             return {"error": "Add the Paluwagan workbook on the Files page first."}
         return {"workbook": plan.workbook, "year": plan.year, "counts": plan.counts(),
-                "report": [c.__dict__ for c in plan.report], "replaces": self._ws.has_db()}
+                "report": [c.__dict__ for c in plan.report], "replaces": self._ws.has_db(),
+                "changes": self._ws.app_changes()}
 
     @_safe
-    def import_run(self) -> dict:
-        _, moved = self._ws.import_workbook()
+    def import_run(self, discard_changes: bool = False) -> dict:
+        try:
+            _, moved = self._ws.import_workbook(user=self._user or "Tugma", discard_changes=bool(discard_changes))
+        except PermissionError as e:
+            return {"error": str(e), "locked": True}
         self._r = None
         return {"ok": True, "backup": f"backups/{moved.name}" if moved else ""}
 
@@ -900,7 +910,13 @@ class Api:
                 c = sm["counts"]
                 bank = {"gap": sm["gap"], "start": sm["start"], "end": sm["end"], "verified": sm["verified"],
                         "left": c["suggestions"] + c["check"] + c["bank"] + c["sheet"], "fund": sm.get("fund")}
-        return self._out({**cs, "import": info, "bank": bank,
+        db = self._ws.db()
+        try:
+            chk = audit.verify(db.con)
+        finally:
+            db.close()
+        return self._out({**cs, "import": info, "bank": bank, "user": self._user,
+                          "audit": {"ok": chk["ok"], "entries": chk["entries"], "fingerprint": chk["fingerprint"]},
                           "overdue": [self._loan_row(v) for v in overdue],
                           "dueSoon": [self._loan_row(v) for v in soon]})
 
@@ -943,11 +959,13 @@ class Api:
         db = self._ws.db()
         try:
             v = next((x for x in loan_views(db) if x.loan.id == int(loan_id)), None)
+            if v is None:
+                return {"error": "That loan doesn't exist."}
+            pays = [str(r[0]) for r in db.con.execute("SELECT id FROM loan_payments WHERE loan_id = ?", (v.loan.id,))]
+            hist = self._history(db, [("loans", str(v.loan.id))] + [("loan_payments", i) for i in pays])
         finally:
             db.close()
-        if v is None:
-            return {"error": "That loan doesn't exist."}
-        return self._out(self._loan_row(v, detail=True))
+        return self._out(self._loan_row(v, detail=True) | {"history": hist, "user": self._user})
 
     def _bank_names_for(self, name: str) -> list[str]:
         if self._r is None:
@@ -1004,6 +1022,9 @@ class Api:
         db = self._ws.db()
         try:
             st = member_statement(db, int(member_id))
+            credits = [str(r[0]) for r in db.con.execute("SELECT id FROM savings_credits WHERE member_id = ? AND source != 'import'",
+                                                          (int(member_id),))]
+            hist = self._history(db, [("members", str(int(member_id)))] + [("savings_credits", c) for c in credits])
         finally:
             db.close()
         m = st["member"]
@@ -1023,8 +1044,300 @@ class Api:
             "year": st["year"], "months": {str(k): v for k, v in sorted(st["months"].items())},
             "saved": st["saved"], "logged": st["logged_savings"], "summary": st["summary"],
             "loans": [self._loan_row(v) for v in st["loans"]], "entries": entries,
-            "bankNames": self._bank_names_for(m.name), "statementsReady": self._r is not None,
+            "bankNames": self._bank_names_for(m.name), "statementsReady": self._r is not None, "history": hist,
         })
+
+    # ------------------------------------------------------------------ who is using the app
+    def _people(self, db) -> list[dict]:
+        return [{"id": u["id"], "name": u["name"], "role": u["role"], "pin": bool(u["pin"])} for u in db.users()]
+
+    @_safe
+    def who(self) -> dict:
+        if not self._ws.has_db():
+            return {"db": False, "user": ""}
+        db = self._ws.db()
+        try:
+            return {"db": True, "user": self._user, "users": self._people(db), "last": db.meta("last_user", "")}
+        finally:
+            db.close()
+
+    @_safe
+    def sign_in(self, user_id: int, pin: str = "") -> dict:
+        db = self._ws.db()
+        try:
+            u = next((x for x in db.users() if x["id"] == int(user_id)), None)
+            if u is None:
+                return {"error": "That person isn't on the list."}
+            if not pin_ok(u["pin"], pin):
+                return {"error": "That PIN is wrong."}
+            self._user = u["name"]
+            db.set_meta("last_user", u["name"])
+            db.con.commit()
+            return {"ok": True, "user": self._user}
+        finally:
+            db.close()
+
+    @_safe
+    def sign_out(self) -> dict:
+        self._user = ""
+        return {"ok": True}
+
+    @_safe
+    def add_user(self, name: str, role: str = "officer", pin: str = "") -> dict:
+        """Add someone to the list. Someone not signed in adds themselves (logged under their own name) and is
+        signed in as them; a signed-in person adds someone else."""
+        db = self._ws.db()
+        try:
+            me = not self._user
+            nid = Records(db, self._user or name).add_user(name, role, pin)
+            if me:
+                self._user = " ".join(name.split())
+                db.set_meta("last_user", self._user)
+                db.con.commit()
+            return {"ok": True, "id": nid}
+        except RecordError as e:
+            return {"error": str(e)}
+        finally:
+            db.close()
+
+    @_safe
+    def change_pin(self, old: str, new: str) -> dict:
+        return self._change(lambda rec, db: rec.set_pin(
+            next(u["id"] for u in db.users() if u["name"] == self._user), old, new))
+
+    @_safe
+    def clear_pin(self, user_id: int, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.clear_pin(int(user_id), reason))
+
+    # ------------------------------------------------------------------ changes (all logged)
+    def _change(self, fn) -> dict:
+        if not self._ws.has_db():
+            return {"error": "Import the workbook first (Files page)."}
+        if not self._user:
+            return {"error": "Choose who you are first.", "needUser": True}
+        db = self._ws.db()
+        try:
+            out = fn(Records(db, self._user), db)
+        except RecordError as e:
+            return {"error": str(e)}
+        finally:
+            db.close()
+        self._r = None          # the ledger changed: match again on the next page
+        return self._out({"ok": True, "result": out})
+
+    @_safe
+    def form_data(self) -> dict:
+        """What the entry forms need: people, open loans, entry types."""
+        if not self._ws.has_db():
+            return {"noDb": True}
+        db = self._ws.db()
+        try:
+            views = loan_views(db)
+            members = db.members()
+            admins = sorted({t["admin"] for t in db.transactions() if t["admin"]}, key=str.lower)
+            year = db.meta("coop_year", str(date.today().year))
+        finally:
+            db.close()
+        return self._out({
+            "user": self._user, "year": year, "types": ENTRY_TYPES, "admins": admins,
+            "members": [{"id": m.id, "name": m.name, "kind": m.kind, "shares": m.shares, "officer": m.officer}
+                        for m in members],
+            "loans": [{"id": v.loan.id, "borrower": v.loan.borrower, "memberId": v.loan.member_id,
+                       "released": v.loan.released, "balance": v.balance, "instalment": v.instalment,
+                       "status": v.status} for v in views if v.status != "paid"],
+        })
+
+    @_safe
+    def add_entry(self, d: dict) -> dict:
+        return self._change(lambda rec, db: rec.add_entry(
+            d.get("type", ""), d.get("date"), d.get("amount"), d.get("memberId") or None, d.get("admin", ""),
+            d.get("note", ""), d.get("loanId") or None, d.get("month"), d.get("year")))
+
+    @_safe
+    def edit_entry(self, tid: str, changes: dict, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.edit_entry(tid, changes, reason))
+
+    @_safe
+    def void_entry(self, tid: str, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.void_entry(tid, reason))
+
+    @_safe
+    def add_loan(self, d: dict) -> dict:
+        return self._change(lambda rec, db: rec.add_loan(
+            d.get("released"), d.get("principal"), d.get("term"), d.get("memberId") or None,
+            d.get("newBorrower", ""), d.get("kind", "non-member"), d.get("charge") or "0",
+            d.get("rate") or db.meta("interest_rate", "0.05"), bool(d.get("releaseEntry", True)),
+            d.get("admin", ""), d.get("note", "")))
+
+    @_safe
+    def edit_loan(self, loan_id: int, changes: dict, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.edit_loan(loan_id, changes, reason))
+
+    @_safe
+    def void_loan(self, loan_id: int, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.void_loan(loan_id, reason))
+
+    @_safe
+    def add_member(self, d: dict) -> dict:
+        return self._change(lambda rec, db: rec.add_member(
+            d.get("name", ""), d.get("kind", "member"), d.get("shares") or "0", bool(d.get("officer")), d.get("note", "")))
+
+    @_safe
+    def edit_member(self, member_id: int, changes: dict, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.edit_member(member_id, changes, reason))
+
+    @_safe
+    def adjust_savings(self, member_id: int, year: int, month: int, amount: str, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.adjust_savings(member_id, year, month, amount, reason))
+
+    # ------------------------------------------------------------------ entries & audit log
+    def _entry_row(self, t, loans: dict) -> dict:
+        amt_in, amt_out = Decimal(t["amount_in"]), Decimal(t["amount_out"])
+        return {"id": t["id"], "date": t["date"], "dateRaw": t["date_raw"], "type": t["type"], "member": t["member"],
+                "memberId": t["member_id"], "admin": t["admin"], "dir": "in" if amt_in else "out",
+                "amount": amt_in or amt_out, "note": t["note"], "loanId": t["loan_id"] or loans.get(t["id"]),
+                "row": t["source_row"], "source": t["source"], "voided": t["voided"],
+                "bank": "" if t["voided"] else self._bank_word(t["id"])}
+
+    @_safe
+    def entries(self, filters: dict | None = None) -> dict:
+        """Every entry (voided ones too, marked), newest first, with simple filters."""
+        if not self._ws.has_db():
+            return {"noDb": True}
+        f = filters or {}
+        self._ready_quiet()
+        db = self._ws.db()
+        try:
+            rows = db.con.execute("SELECT * FROM transactions ORDER BY COALESCE(date, '') DESC, id DESC").fetchall()
+            pay = {r[0]: r[1] for r in db.con.execute("SELECT transaction_id, loan_id FROM loan_payments WHERE transaction_id IS NOT NULL")}
+            edited = {r[0] for r in db.con.execute("SELECT DISTINCT entity_id FROM audit WHERE entity = 'transactions' AND action != 'add'")}
+        finally:
+            db.close()
+        q = (f.get("q") or "").strip().lower()
+        out, types = [], set()
+        for t in rows:
+            types.add(t["type"])
+            x = self._entry_row(t, pay)
+            if f.get("type") and x["type"] != f["type"]:
+                continue
+            if f.get("from") and (x["date"] or "") < f["from"]:
+                continue
+            if f.get("to") and (x["date"] or "9") > f["to"]:
+                continue
+            show = f.get("show", "active")
+            if show == "active" and x["voided"] or show == "voided" and not x["voided"] or \
+                    show == "app" and x["source"] != "app" or show == "edited" and x["id"] not in edited:
+                continue
+            if q and q not in " ".join(str(v) for v in (x["id"], x["member"], x["type"], x["admin"], x["note"],
+                                                         x["amount"], x["date"], x["row"] or "")).lower():
+                continue
+            x["edited"] = x["id"] in edited
+            out.append(x)
+        total = len(out)
+        return self._out({"entries": out[:500], "total": total, "types": sorted(types, key=str.lower),
+                          "user": self._user, "statementsReady": self._r is not None})
+
+    @_safe
+    def entry(self, tid: str) -> dict:
+        self._ready_quiet()
+        db = self._ws.db()
+        try:
+            t = db.con.execute("SELECT * FROM transactions WHERE id = ?", (tid,)).fetchone()
+            if t is None:
+                return {"error": "That entry doesn't exist."}
+            pay = {r[0]: r[1] for r in db.con.execute("SELECT transaction_id, loan_id FROM loan_payments WHERE transaction_id = ?", (tid,))}
+            credit = db.con.execute("SELECT year, month FROM savings_credits WHERE transaction_id = ? AND voided = ''", (tid,)).fetchone()
+            hist = self._history(db, [("transactions", tid)] + [
+                ("savings_credits", str(r[0])) for r in db.con.execute("SELECT id FROM savings_credits WHERE transaction_id = ?", (tid,))] + [
+                ("loan_payments", str(r[0])) for r in db.con.execute("SELECT id FROM loan_payments WHERE transaction_id = ?", (tid,))])
+        finally:
+            db.close()
+        x = self._entry_row(t, pay)
+        x["month"], x["year"] = (credit[1], credit[0]) if credit else (None, None)
+        x["history"] = hist
+        if self._r is not None and tid in self._lmap:
+            x["match"] = self._sheet_dict(self._lmap[tid])
+        return self._out(x)
+
+    _LABELS = {"amount_in": "amount in", "amount_out": "amount out", "member_id": "member", "date_raw": "",
+              "release_txn": "release entry", "transaction_id": "entry", "loan_id": "loan", "pin": "PIN",
+              "source": "", "source_row": "", "seq": "payment no."}
+    _WHAT = {"transactions": "entry", "loans": "loan", "loan_payments": "loan payment", "savings_credits": "savings credit",
+            "members": "member", "users": "person", "records": "all records"}
+
+    def _diff(self, e) -> list[dict]:
+        before = json.loads(e["before"]) if e["before"] else None
+        after = json.loads(e["after"]) if e["after"] else None
+        if e["entity"] == "records":
+            return [{"field": "rows fingerprinted", "to": str((after or {}).get("count", ""))}]
+        out = []
+        keys = (after or before or {}).keys()
+        for k in keys:
+            if k in ("id",) or self._LABELS.get(k, k) == "" or (k == "member_id" and "member" in keys):
+                continue
+            a = (before or {}).get(k)
+            b = (after or {}).get(k)
+            if before is not None and a == b:
+                continue
+            if after is not None and before is None and b in (None, "", 0, "0.00"):
+                continue
+            if k == "pin":
+                a, b = ("set" if a else "none"), ("set" if b else "none")
+            elif k == "member_id":
+                a, b = self._names.get(a, a), self._names.get(b, b)
+            out.append({"field": self._LABELS.get(k, k).replace("_", " "), "from": "" if a is None else str(a),
+                        "to": "" if b is None else str(b)})
+        return out
+
+    def _history(self, db, keys: list[tuple[str, str]], limit: int = 200) -> list[dict]:
+        if not keys:
+            return []
+        self._names = {r[0]: r[1] for r in db.con.execute("SELECT id, name FROM members")}
+        cond = " OR ".join("(entity = ? AND entity_id = ?)" for _ in keys)
+        rows = db.con.execute(f"SELECT * FROM audit WHERE {cond} ORDER BY id DESC LIMIT ?",  # noqa: S608
+                              [v for k in keys for v in k] + [limit]).fetchall()
+        return [self._audit_row(e) for e in rows]
+
+    def _audit_row(self, e) -> dict:
+        return {"id": e["id"], "at": e["at"], "user": e["user"], "action": e["action"], "entity": e["entity"],
+                "what": self._WHAT.get(e["entity"], e["entity"]), "entityId": e["entity_id"], "reason": e["reason"],
+                "changes": self._diff(e), "hash": e["hash"][:12]}
+
+    @_safe
+    def audit_log(self, filters: dict | None = None) -> dict:
+        if not self._ws.has_db():
+            return {"noDb": True}
+        f = filters or {}
+        db = self._ws.db()
+        try:
+            check = audit.verify(db.con)
+            where, args = [], []
+            for k, col in (("user", "user"), ("action", "action"), ("entity", "entity")):
+                if f.get(k):
+                    where.append(f"{col} = ?")
+                    args.append(f[k])
+            if f.get("q"):
+                where.append("(entity_id LIKE ? OR reason LIKE ? OR before LIKE ? OR after LIKE ?)")
+                args += [f"%{f['q']}%"] * 4
+            if f.get("from"):
+                where.append("at >= ?")
+                args.append(f["from"])
+            if f.get("to"):
+                where.append("at < ?")
+                args.append(f["to"] + "T99")
+            sql = "SELECT * FROM audit" + (" WHERE " + " AND ".join(where) if where else "")
+            self._names = {r[0]: r[1] for r in db.con.execute("SELECT id, name FROM members")}
+            total = db.con.execute(sql.replace("SELECT *", "SELECT COUNT(*)"), args).fetchone()[0]
+            off = max(int(f.get("offset") or 0), 0)
+            rows = db.con.execute(sql + " ORDER BY id DESC LIMIT 200 OFFSET ?", [*args, off]).fetchall()
+            users = [r[0] for r in db.con.execute("SELECT DISTINCT user FROM audit ORDER BY user")]
+            actions = [r[0] for r in db.con.execute("SELECT DISTINCT action FROM audit ORDER BY action")]
+        finally:
+            db.close()
+        return {"entries": [self._audit_row(e) for e in rows], "total": total, "offset": off,
+                "users": users, "actions": actions, "check": check | {"changed": check["changed"][:50],
+                                                                       "unknown": check["unknown"][:50],
+                                                                       "missing": check["missing"][:50]}}
 
     # ------------------------------------------------------------------ search
     @_safe

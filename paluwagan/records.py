@@ -10,6 +10,9 @@ Rules:
 """
 from __future__ import annotations
 
+import re
+from types import SimpleNamespace
+
 import hashlib
 import hmac
 import os
@@ -23,6 +26,11 @@ from .db import CoopDB, money
 ENTRY_TYPES = {"Savings": "in", "Loan Payments": "in", "Other money in": "in",
                "Loans": "out", "transfer charges": "out", "Other money out": "out", "Payout": "out"}
 ZERO = Decimal("0")
+
+
+def payout_id(year: int, member_id: int) -> int:
+    """The same on every copy, so two copies starting the payout list make the same rows."""
+    return int(year) * 10 ** 12 + int(member_id)
 
 
 class RecordError(ValueError):
@@ -99,9 +107,16 @@ class Records:
     def _member(self, member_id) -> dict:
         return self._row("members", int(member_id))
 
+    def _ins(self, sql: str, args=(), rid=None):
+        """INSERT with an id from this copy's block (or the id given), so copies can be merged."""
+        t = re.match(r"\s*INSERT INTO (\w+)\(", sql).group(1)
+        rid = self.db.new_id(t) if rid is None else rid
+        self.con.execute(sql.replace(f"INSERT INTO {t}(", f"INSERT INTO {t}(id, ", 1).replace("VALUES(", "VALUES(?, ", 1),
+                         (rid, *args))
+        return SimpleNamespace(lastrowid=rid)
+
     def _next_txn_id(self) -> str:
-        n = self.con.execute("SELECT MAX(CAST(SUBSTR(id, 2) AS INTEGER)) FROM transactions WHERE id LIKE 'T%'").fetchone()[0]
-        return f"T{(n or 0) + 1}"
+        return self.db.new_txn_id()
 
     def _coop_year(self) -> int:
         return int(self.db.meta("coop_year", date.today().year))
@@ -142,7 +157,7 @@ class Records:
                 if not 0 <= month <= 12:
                     raise RecordError("The month must be 1–12 (or 0 for the initial deposit).")
                 tid = self._insert_txn(type_, when, amt, m, admin, note)
-                cur = self.con.execute("INSERT INTO savings_credits(member_id, year, month, amount, transaction_id, source)"
+                cur = self._ins("INSERT INTO savings_credits(member_id, year, month, amount, transaction_id, source)"
                                        " VALUES(?,?,?,?,?, 'app')", (m["id"], year, month, money(amt), tid))
                 self._log("add", "savings_credits", cur.lastrowid)
                 return tid
@@ -156,7 +171,7 @@ class Records:
                 tid = self._insert_txn(type_, when, amt, m, admin, note, ln["id"])
                 seq = self.con.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM loan_payments WHERE loan_id = ?",
                                        (ln["id"],)).fetchone()[0]
-                cur = self.con.execute("INSERT INTO loan_payments(loan_id, seq, amount, date, transaction_id, source)"
+                cur = self._ins("INSERT INTO loan_payments(loan_id, seq, amount, date, transaction_id, source)"
                                        " VALUES(?,?,?,?,?, 'app')", (ln["id"], seq, money(amt), when.isoformat(), tid))
                 self._log("add", "loan_payments", cur.lastrowid)
                 return tid
@@ -266,7 +281,7 @@ class Records:
             raise RecordError("Choose the borrower, or type a new borrower's name.")
         total = principal + (principal * rate * term).quantize(Decimal("0.01")) + charge
         membership = "Member" if m["kind"] == "member" else "Non-Member"
-        cur = self.con.execute(
+        cur = self._ins(
             "INSERT INTO loans(borrower, member_id, membership, released, principal, term, rate, charge, total, note, source)"
             " VALUES(?,?,?,?,?,?,?,?,?,?, 'app')",
             (m["name"], m["id"], membership, released.isoformat(), money(principal), term, str(rate), money(charge),
@@ -343,7 +358,7 @@ class Records:
             raise RecordError("Choose member or non-member.")
         if self.con.execute("SELECT 1 FROM members WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
             raise RecordError(f"There's already someone called {name}.")
-        cur = self.con.execute("INSERT INTO members(name, kind, shares, officer, note, source) VALUES(?,?,?,?,?, 'app')",
+        cur = self._ins("INSERT INTO members(name, kind, shares, officer, note, source) VALUES(?,?,?,?,?, 'app')",
                                (name, kind, money(shares or 0), int(bool(officer)), (note or "").strip()))
         self._log("add", "members", cur.lastrowid)
         return cur.lastrowid
@@ -402,7 +417,7 @@ class Records:
             m = self._member(member_id)
             if m["kind"] != "member":
                 raise RecordError(f"{m['name']} isn't a member.")
-            cur = self.con.execute("INSERT INTO savings_credits(member_id, year, month, amount, source, note)"
+            cur = self._ins("INSERT INTO savings_credits(member_id, year, month, amount, source, note)"
                                    " VALUES(?,?,?,?, 'adjust', ?)", (m["id"], int(year), int(month), money(a), reason))
             audit.append(self.con, self.user, "adjust", "savings_credits", cur.lastrowid, reason, None,
                          audit.row_dict(self.con, "savings_credits", cur.lastrowid))
@@ -418,7 +433,7 @@ class Records:
         with self.con:
             if self.con.execute("SELECT 1 FROM users WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
                 raise RecordError(f"{name} is already on the list.")
-            cur = self.con.execute("INSERT INTO users(name, role, pin) VALUES(?,?,?)",
+            cur = self._ins("INSERT INTO users(name, role, pin) VALUES(?,?,?)",
                                    (name, role if role in ("admin", "officer") else "officer", hash_pin(pin) if pin else ""))
             self._log("add", "users", cur.lastrowid)
             return cur.lastrowid
@@ -469,7 +484,7 @@ class Records:
             else:
                 raise RecordError("Choose who is asking, or type a new borrower's name.")
             pos = self.con.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM loan_requests").fetchone()[0]
-            cur = self.con.execute("INSERT INTO loan_requests(member_id, amount, term, requested, position, note)"
+            cur = self._ins("INSERT INTO loan_requests(member_id, amount, term, requested, position, note)"
                                    " VALUES(?,?,?,?,?,?)", (m["id"], money(a), term, when.isoformat(), pos, (note or "").strip()))
             self._log("add", "loan_requests", cur.lastrowid)
             return cur.lastrowid
@@ -544,7 +559,8 @@ class Records:
             for (mid,) in self.con.execute("SELECT id FROM members WHERE kind = 'member' AND id NOT IN "
                                            "(SELECT member_id FROM payouts WHERE year = ?) ORDER BY id", (int(year),)).fetchall():
                 pos += 1
-                cur = self.con.execute("INSERT INTO payouts(member_id, year, position) VALUES(?,?,?)", (mid, int(year), pos))
+                cur = self._ins("INSERT INTO payouts(member_id, year, position) VALUES(?,?,?)", (mid, int(year), pos),
+                                rid=payout_id(int(year), mid))
                 self._log("add", "payouts", cur.lastrowid, f"payout list for {year}")
                 n += 1
         return n
@@ -569,7 +585,7 @@ class Records:
             m = self._member(member_id)
             if self.con.execute("SELECT 1 FROM holds WHERE member_id = ? AND lifted = ''", (m["id"],)).fetchone():
                 raise RecordError(f"{m['name']} is already on hold. Lift that hold first, or add to its reason.")
-            cur = self.con.execute("INSERT INTO holds(member_id, reason, since) VALUES(?,?,?)",
+            cur = self._ins("INSERT INTO holds(member_id, reason, since) VALUES(?,?,?)",
                                    (m["id"], reason, date.today().isoformat()))
             self._log("hold", "holds", cur.lastrowid, reason)
             return cur.lastrowid

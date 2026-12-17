@@ -21,6 +21,24 @@ from pathlib import Path
 
 DB_FILE = "tugma.db"
 SCHEMA_VERSION = 3
+
+# Every copy of the records (each computer that imports a shared backup) has its own short code.
+# Records made in that copy get ids from the code's own block, so two copies never hand out the
+# same id and their changes can be merged later (see sync.py).
+REPLICA_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"     # 32 symbols, no 0/O or 1/I
+ID_BLOCK = 10 ** 7
+
+
+def new_replica_code() -> str:
+    import secrets
+    return "".join(secrets.choice(REPLICA_ALPHABET) for _ in range(3))
+
+
+def replica_base(code: str) -> int:
+    n = 0
+    for ch in code:
+        n = n * len(REPLICA_ALPHABET) + REPLICA_ALPHABET.index(ch)
+    return (n + 1) * ID_BLOCK
 ZERO = Decimal("0")
 
 SCHEMA = """
@@ -295,6 +313,32 @@ class CoopDB:
     def set_meta(self, key: str, value) -> None:
         self.con.execute("INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                          (key, value if isinstance(value, str) else json.dumps(value)))
+
+    def replica(self) -> str:
+        """This copy's code, made the first time it's needed."""
+        code = self.meta("replica")
+        if not code:
+            code = new_replica_code()
+            if self.con.in_transaction:
+                self.set_meta("replica", code)
+            else:
+                with self.con:
+                    self.set_meta("replica", code)
+        return code
+
+    def new_id(self, table: str, key: str = "id") -> int:
+        """The next id in this copy's block (fixed table names only)."""
+        base = replica_base(self.replica())
+        n = self.con.execute(f"SELECT MAX({key}) FROM {table} WHERE {key} > ? AND {key} < ?",  # noqa: S608
+                             (base, base + ID_BLOCK)).fetchone()[0]
+        return (n or base) + 1
+
+    def new_txn_id(self) -> str:
+        """Entries made in the app: T<n>-<copy code>, e.g. T5-K7Q."""
+        code = self.replica()
+        n = self.con.execute("SELECT MAX(CAST(SUBSTR(id, 2, INSTR(id, '-') - 2) AS INTEGER)) FROM transactions"
+                             " WHERE id LIKE ?", (f"T%-{code}",)).fetchone()[0]
+        return f"T{(n or 0) + 1}-{code}"
 
     def meta_json(self, key: str, default=None):
         v = self.meta(key)

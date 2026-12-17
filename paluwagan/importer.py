@@ -71,7 +71,7 @@ class PlanLoan:
     borrower: str               # member name it's filed under
     term: int
     payments: list[dict]        # {amount, date, txn}
-    release_txn: str | None
+    release_txns: list[str]     # the Trans release row(s); more than one when released in parts
 
 
 @dataclass
@@ -194,7 +194,7 @@ def read_workbook(path: str | Path, sheet: str = "Trans") -> Plan:
             term = int(t) if t == int(t) and t > 0 else 0
         except Exception:  # noqa: BLE001
             term = 0
-        plan_loans.append(PlanLoan(ln, who, term, [], None))
+        plan_loans.append(PlanLoan(ln, who, term, [], []))
 
     # each Trans row -> member (only when the name is clearly one person)
     txn_member = {}
@@ -206,7 +206,7 @@ def read_workbook(path: str | Path, sheet: str = "Trans") -> Plan:
     # release rows: the same linking the Cross-checks page used, without the bank
     lc = loans_check(_NoBank(ledger), loans)
     for pl, x in zip(plan_loans, lc["loans"]):
-        pl.release_txn = x["trans"].split(",")[0] if x["trans"] else None
+        pl.release_txns = x["trans"].split(",") if x["trans"] else []
 
     # payment dates: the Loans sheet has amounts only; take dates from 'Loan Payments' rows in Trans
     pays = sorted((l for l in ledger if l.type.lower() == "loan payments" and l.direction == "in" and l.date),
@@ -253,7 +253,7 @@ def read_workbook(path: str | Path, sheet: str = "Trans") -> Plan:
         detail += f" (the Savings sheet's Shares column adds up to {shares_savings:g}; {share_diff} member(s) differ)"
     if div and Decimal(div) != shares_counted:
         detail += (f". The Summary sheet divides loan profit by a typed-in {div}, so its share per head is lower than "
-                   f"the app's. The app divides by the members' shares.")
+                   f"the app's. The app divides by the members' shares")
         rep.append(Check("warn", "Total shares differ from the Summary sheet", detail + "."))
     else:
         rep.append(Check("good", "Total shares", detail + "."))
@@ -279,7 +279,7 @@ def read_workbook(path: str | Path, sheet: str = "Trans") -> Plan:
     rep.append(Check("good" if linked == n_pay else "info", f"Payment dates: {linked} of {n_pay} found in Trans",
                      "The Loans sheet only has payment amounts. Dates come from matching 'Loan Payments' rows in Trans; "
                      "the rest are imported without a date." if linked != n_pay else ""))
-    no_rel = [p for p in plan_loans if not p.release_txn]
+    no_rel = [p for p in plan_loans if not p.release_txns]
     if no_rel:
         rep.append(Check("info", f"{len(no_rel)} loan(s) with no release row in Trans",
                          "Often logged under a different name or amount. They're shown on the Loans page."))
@@ -341,10 +341,11 @@ def apply(plan: Plan, folder: str | Path, backup: Callable[[Path], None] | None 
                     "INSERT INTO loans(borrower, member_id, membership, released, principal, term, rate, charge, total,"
                     " release_txn, source, source_row) VALUES(?,?,?,?,?,?,?,?,?,?, 'import', ?)",
                     (ln.name, ids[p.borrower], ln.membership, iso(ln.released), money(ln.principal), p.term or 1,
-                     str(INTEREST_RATE), money(ln.charge), money(ln.total), p.release_txn, ln.row))
+                     str(INTEREST_RATE), money(ln.charge), money(ln.total),
+                     p.release_txns[0] if p.release_txns else None, ln.row))
                 lid = cur.lastrowid
-                if p.release_txn:
-                    db.con.execute("UPDATE transactions SET loan_id = ? WHERE id = ?", (lid, p.release_txn))
+                for t in p.release_txns:
+                    db.con.execute("UPDATE transactions SET loan_id = ? WHERE id = ?", (lid, t))
                 for k, x in enumerate(p.payments, start=1):
                     db.con.execute("INSERT INTO loan_payments(loan_id, seq, amount, date, transaction_id, source)"
                                    " VALUES(?,?,?,?,?, 'import')", (lid, k, money(x["amount"]), iso(x["date"]), x["txn"]))

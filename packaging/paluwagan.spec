@@ -24,7 +24,7 @@ a = Analysis(
     pathex=[str(ROOT)],
     binaries=binaries, datas=datas, hiddenimports=hidden,
     # the older terminal version isn't part of the portable app
-    excludes=["textual", "paluwagan.tui", "tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "gi", "cefpython3"],
+    excludes=["tkinter", "PyQt5", "PyQt6", "PySide2", "PySide6", "gi", "cefpython3"],
     noarchive=False,
 )
 pyz = PYZ(a.pure)

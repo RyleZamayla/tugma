@@ -1,7 +1,6 @@
 """Command line entry point.
 
     paluwagan [FOLDER]                 open the app in its own window (default)
-    paluwagan tui [FOLDER]             the older terminal version (starts on the Files screen)
     paluwagan check [FOLDER]           print a summary to the terminal
     paluwagan export [FOLDER] [-o X]   write the Excel reconciliation report
 """
@@ -137,7 +136,7 @@ def main(argv=None) -> int:
     if sys.stdout is None or sys.stderr is None:      # windowed (.exe / pythonw): no console
         _log_to((app_home() if is_packaged() else Path.cwd()) / "paluwagan.log")
     cmd = "window"
-    if argv and argv[0] in ("check", "export", "tui", "window"):
+    if argv and argv[0] in ("check", "export", "window"):
         cmd = argv.pop(0)
     ap = argparse.ArgumentParser(prog="paluwagan", description="Reconcile the Paluwagan sheet with BPI statements.")
     ap.add_argument("folder", nargs="?", default=None,
@@ -146,8 +145,6 @@ def main(argv=None) -> int:
     ap.add_argument("--statements", nargs="+", help="statement PDFs (default: FOLDER/statements/*.pdf)")
     ap.add_argument("--sheet", default="Trans", help="ledger sheet name (default: Trans)")
     ap.add_argument("-o", "--output", help="export: output .xlsx path")
-    ap.add_argument("--skip-files", action="store_true",
-                    help="tui: go straight to the dashboard instead of the Files screen")
     ap.add_argument("--debug", action="store_true", help="window: allow the web inspector")
     a = ap.parse_args(argv)
     if a.folder is None:
@@ -159,12 +156,8 @@ def main(argv=None) -> int:
         return cmd_check(a)
     if cmd == "export":
         return cmd_export(a)
-    if cmd == "window":
-        from .gui.window import run_window
-        run_window(_ws(a), debug=a.debug)
-        return 0
-    from .tui import run_tui
-    run_tui(_ws(a), ask_files=not (a.skip_files or a.workbook or a.statements))
+    from .gui.window import run_window
+    run_window(_ws(a), debug=a.debug)
     return 0
 
 

@@ -78,7 +78,6 @@ cd ~/Documents/paluwagan-reconciler
 .venv/bin/paluwagan workspace                # the window
 .venv/bin/paluwagan check workspace          # print the summary only
 .venv/bin/paluwagan export workspace -o report.xlsx
-.venv/bin/paluwagan tui workspace            # the older terminal version
 ```
 
 ### Search tips

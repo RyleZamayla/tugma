@@ -7,7 +7,7 @@ name = "paluwagan-reconciler"
 version = "1.0.1"
 description = "Tugma – reconcile the Paluwagan workbook against BPI statement PDFs (desktop app)"
 requires-python = ">=3.10"
-dependencies = ["openpyxl>=3.1", "pypdfium2>=4.30", "pywebview>=5.0"]
+dependencies = ["openpyxl>=3.1", "pypdfium2>=4.30", "pywebview>=5.0", "cryptography>=42"]
 
 [project.scripts]
 paluwagan = "paluwagan.cli:main"

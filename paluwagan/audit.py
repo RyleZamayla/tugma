@@ -46,14 +46,20 @@ def row_dict(con: sqlite3.Connection, table: str, rid) -> dict | None:
 
 
 def append(con: sqlite3.Connection, user: str, action: str, entity: str, entity_id, reason: str = "",
-           before=None, after=None) -> dict:
-    """Add one entry (call inside the same transaction as the change it records)."""
+           before=None, after=None, at: str | None = None, raw: dict | None = None) -> dict:
+    """Add one entry (call inside the same transaction as the change it records).
+    raw: an entry from another copy, added as it is (its own time, before and after) to this chain."""
     last = con.execute("SELECT id, hash FROM audit ORDER BY id DESC LIMIT 1").fetchone()
     prev = last[1] if last else GENESIS
-    e = {"id": (last[0] + 1) if last else 1, "at": datetime.now().isoformat(timespec="seconds"),
-         "user": user, "action": action, "entity": entity, "entity_id": str(entity_id) if entity_id is not None else "",
-         "reason": reason or "", "before": canon(before) if before is not None else "",
-         "after": canon(after) if after is not None else ""}
+    if raw is not None:
+        e = {k: raw[k] for k in ("at", "user", "action", "entity", "entity_id", "reason", "before", "after")}
+        e["id"] = (last[0] + 1) if last else 1
+    else:
+        e = {"id": (last[0] + 1) if last else 1, "at": at or datetime.now().isoformat(timespec="seconds"),
+             "user": user, "action": action, "entity": entity,
+             "entity_id": str(entity_id) if entity_id is not None else "",
+             "reason": reason or "", "before": canon(before) if before is not None else "",
+             "after": canon(after) if after is not None else ""}
     e["prev"], e["hash"] = prev, entry_hash(prev, e)
     con.execute("INSERT INTO audit(id, at, user, action, entity, entity_id, reason, before, after, prev, hash)"
                 " VALUES(:id, :at, :user, :action, :entity, :entity_id, :reason, :before, :after, :prev, :hash)", e)
@@ -73,6 +79,35 @@ def fingerprint(h: str) -> str:
     return f"{h[:4]}-{h[4:8]}-{h[8:12]}".upper() if h else ""
 
 
+def content_id(e: dict) -> str:
+    """Identifies an entry by what it says, not where it sits in a chain (used to merge two copies)."""
+    return hashlib.sha256(canon({k: e[k] for k in ("at", "user", "action", "entity", "entity_id", "reason",
+                                                   "before", "after")}).encode("utf-8")).hexdigest()
+
+
+def _expect(expected: dict, history: dict | None, e: dict) -> None:
+    after = json.loads(e["after"]) if e["after"] else None
+    if e["entity"] == "records" and after and "rows" in after:
+        expected.update(after["rows"])
+        if history is not None:
+            for k, h in after["rows"].items():
+                history.setdefault(k, set()).add(h)
+    elif e["entity"] in TRACKED and e["entity_id"]:
+        k, h = f"{e['entity']}:{e['entity_id']}", row_hash(after) if after is not None else None
+        expected[k] = h
+        if history is not None:
+            history.setdefault(k, set()).add(h)
+
+
+def expected_rows(con: sqlite3.Connection) -> tuple[dict, dict]:
+    """("table:id" -> hash the log says the row has now, "table:id" -> every hash the log ever gave it).
+    A hash of None means the row was removed on purpose."""
+    expected, history = {}, {}
+    for e in con.execute("SELECT * FROM audit ORDER BY id"):
+        _expect(expected, history, dict(e))
+    return expected, history
+
+
 def verify(con: sqlite3.Connection) -> dict:
     """Check the chain, then every tracked row against what the log says it should be."""
     entries = con.execute("SELECT * FROM audit ORDER BY id").fetchall()
@@ -83,11 +118,7 @@ def verify(con: sqlite3.Connection) -> dict:
         if e["prev"] != prev or entry_hash(prev, e) != e["hash"]:
             broken = broken or {"id": e["id"], "at": e["at"]}
         prev = e["hash"]
-        after = json.loads(e["after"]) if e["after"] else None
-        if e["entity"] == "records" and after and "rows" in after:
-            expected.update(after["rows"])
-        elif e["entity"] in TRACKED and e["entity_id"]:
-            expected[f"{e['entity']}:{e['entity_id']}"] = row_hash(after) if after is not None else None
+        _expect(expected, None, e)
     if entries and entries[-1]["id"] != len(entries):
         broken = broken or {"id": None, "at": "", "note": "entries are missing"}
     changed, unknown = [], []

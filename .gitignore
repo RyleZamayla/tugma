@@ -13,6 +13,10 @@ Reconciliation*.xlsx
 # backups made when starting over – real financial data
 workspace-backup-*/
 
+# shared backup files (encrypted, but they hold every member's records)
+*.tugma
+*.tugma.part
+
 # build outputs
 dist/
 .build-venv/

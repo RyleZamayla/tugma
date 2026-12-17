@@ -1,7 +1,7 @@
 # Builds the portable app for Windows and Mac on GitHub's machines and puts them in ONE folder,
 # ready to copy to a USB stick (the apps share the "workspace" folder next to them).
 # Run it from the repository's Actions tab ("Build portable app" > "Run workflow") and download
-# "Tugma (USB)" from the run's Artifacts, or push a version tag (git tag v1.0.2 && git push origin v1.0.2)
+# "Tugma (USB)" from the run's Artifacts, or push a version tag (git tag v1.2.1 && git push origin v1.2.1)
 # to also publish the zip as a GitHub Release.
 # The repository is PUBLIC: workspace/ (real member data) is git-ignored and is never part of a build,
 # and Releases/Artifacts are visible to anyone. The apps are unsigned (macOS: right-click > Open the first time).

@@ -379,3 +379,18 @@ def loans_check(r: Result, loans: list[Loan], before: int = 7, after: int = 15) 
 def run_checks(r: Result, workbook) -> dict:
     sv, lo = load_savings(workbook), load_loans(workbook)
     return {"savings": savings_check(r, sv) if sv else None, "loans": loans_check(r, lo) if lo else None}
+
+
+def run_checks_db(r: Result, db) -> dict:
+    """The same checks, with savings and loans from the coop database instead of the workbook."""
+    from .coop import loan_views
+    year = int(db.meta("coop_year", date.today().year))
+    sav = db.savings()
+    sv = [SavingsRow(m.name, m.id, m.shares, {mo: v for (y, mo), v in sav.get(m.id, {}).items() if y == year},
+                     sum((v for (y, _), v in sav.get(m.id, {}).items() if y == year), ZERO))
+          for m in db.members("member")]
+    lo = [Loan(v.loan.source_row or v.loan.id, v.loan.released, v.loan.borrower, v.loan.membership, v.loan.principal,
+               str(v.loan.term), v.total, v.paid, v.balance, v.loan.charge,
+               "paid" if v.status == "paid" else v.status, [p.amount for p in v.payments])
+          for v in loan_views(db)]
+    return {"savings": savings_check(r, sv) if sv else None, "loans": loans_check(r, lo) if lo else None}

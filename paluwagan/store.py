@@ -99,6 +99,44 @@ class Workspace:
         self.folder.mkdir(parents=True, exist_ok=True)
         return CoopDB(self.db_path)
 
+    def uses_db(self) -> bool:
+        """True once the workbook has been imported (and no workbook was forced on the command line)."""
+        return not self._workbook and self.has_db()
+
+    def ledger_label(self) -> str:
+        if self.uses_db():
+            db = self.db()
+            try:
+                src = db.meta("imported_from", "")
+            finally:
+                db.close()
+            return "Coop records" + (f" (imported from {src})" if src else "")
+        return self.workbook_path().name
+
+    def load_ledger(self) -> list[LedgerEntry]:
+        if self.uses_db():
+            db = self.db()
+            try:
+                return ledger_from_db(db)
+            finally:
+                db.close()
+        return load_ledger(self.workbook_path(), self.sheet)
+
+    def checks(self, r: Result) -> dict:
+        """Savings and loans compared with the ledger and the bank (from the database once imported)."""
+        if self.uses_db():
+            from .crosscheck import run_checks_db
+            db = self.db()
+            try:
+                return run_checks_db(r, db)
+            finally:
+                db.close()
+        from .crosscheck import run_checks
+        try:
+            return run_checks(r, self.workbook_path())
+        except FileNotFoundError:
+            return {"savings": None, "loans": None}
+
     def import_preview(self, workbook: str | Path | None = None):
         from .importer import read_workbook
         return read_workbook(Path(workbook) if workbook else self.workbook_path(), self.sheet)
@@ -361,14 +399,7 @@ class Workspace:
 
     def run(self) -> Result:
         sts = load_statements(self.statement_paths())
-        if not self._workbook and self.has_db():
-            db = self.db()
-            try:
-                led = ledger_from_db(db)
-            finally:
-                db.close()
-        else:
-            led = load_ledger(self.workbook_path(), self.sheet)
+        led = self.load_ledger()
         links = [(x["bank"], x["ledger"], x.get("note", "")) for x in self.state.links]
         self.result = reconcile(sts, led, aliases=self.state.aliases, manual_links=links,
                                 ignored_bank=self.state.ignored_bank,

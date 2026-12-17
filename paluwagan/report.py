@@ -44,7 +44,7 @@ def _l(l):
     return [l.id, l.date or l.date_raw, l.type, l.member, l.direction, l.amount, l.note]
 
 
-def export(r: Result, path: str | Path, notes: dict[str, str] | None = None, workbook=None) -> Path:
+def export(r: Result, path: str | Path, notes: dict[str, str] | None = None, checks: dict | None = None) -> Path:
     notes = notes or {}
     wb = Workbook()
     wb.remove(wb.active)
@@ -134,10 +134,8 @@ def export(r: Result, path: str | Path, notes: dict[str, str] | None = None, wor
            [_b(b) + [r.personal_reasons.get(b.id, "card/shop payment"), notes.get(b.id, "")] for b in pers],
            money_cols={"Amount", "Balance after"})
 
-    if workbook:
-        from .crosscheck import run_checks
-        cc = run_checks(r, workbook)
-        sv, lo = cc["savings"], cc["loans"]
+    if checks:
+        sv, lo = checks["savings"], checks["loans"]
         if sv:
             _sheet(wb, "Savings check",
                    ["Member (Savings sheet)", "Savings row", "Names in Trans", "Months credited", "Credited (Savings)",

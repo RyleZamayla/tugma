@@ -1,7 +1,9 @@
 """Command line entry point.
 
     paluwagan [FOLDER]                 open the app in its own window (default)
-    paluwagan check [FOLDER]           print a summary to the terminal
+    paluwagan check [FOLDER]           print the bank reconciliation summary
+    paluwagan coop [FOLDER]            print the Coop Summary, overdue loans and the import report
+    paluwagan import [FOLDER] [--yes]  import the workbook into the coop records (tugma.db)
     paluwagan export [FOLDER] [-o X]   write the Excel reconciliation report
 """
 from __future__ import annotations
@@ -12,7 +14,6 @@ import sys
 from decimal import Decimal
 from pathlib import Path
 
-from .crosscheck import run_checks
 from .desktop import app_home, is_packaged
 from .recon import fund_position, gap_breakdown, holder_summary, monthly_summary, statement_summary
 from .store import Workspace
@@ -37,7 +38,7 @@ def cmd_check(a) -> int:
     ws = _ws(a)
     r = ws.run()
     p = lambda x: f"{x:>14,.2f}"  # noqa: E731
-    print(f"Workbook: {ws.workbook_path().name}   Sheet: {ws.sheet}")
+    print(f"Ledger: {ws.ledger_label()}")
     print("\nSTATEMENTS")
     for x in statement_summary(r):
         print(f"  {x['statement']:<24} bank in {p(x['bank_in'])}  sheet in {p(x['sheet_in'])}  "
@@ -84,7 +85,7 @@ def cmd_check(a) -> int:
             print(f"  The holder took out {-fp['holder_net']:,.2f} more of 'their own' money than they put in."
                   " Unless it's explained, that came out of paluwagan money.")
 
-    cc = run_checks(r, ws.workbook_path())
+    cc = ws.checks(r)
     sv = cc["savings"]
     if sv:
         t = sv["totals"]
@@ -126,8 +127,62 @@ def cmd_export(a) -> int:
     ws = _ws(a)
     r = ws.run()
     out = Path(a.output) if a.output else ws.folder / "Reconciliation.xlsx"
-    export(r, out, ws.state.notes, ws.workbook_path())
+    export(r, out, ws.state.notes, ws.checks(r))
     print(f"Wrote {out}")
+    return 0
+
+
+def cmd_import(a) -> int:
+    ws = _ws(a)
+    plan = ws.import_preview(a.workbook)
+    print(f"Importing {plan.workbook} (coop year {plan.year})\n")
+    for c in plan.report:
+        print(f"  [{ {'good': 'ok', 'warn': '!!', 'info': '--'}[c.level] }] {c.title}")
+        if c.detail:
+            print(f"       {c.detail}")
+    if ws.db_path.exists():
+        print(f"\n{ws.db_path.name} already exists; it will be moved into backups/ first.")
+    if not a.yes:
+        if input("\nImport now? [y/N] ").strip().lower() not in ("y", "yes"):
+            print("Nothing imported.")
+            return 1
+    dbp, moved = ws.import_workbook(a.workbook)
+    print(f"Imported into {dbp}" + (f" (previous database in backups/{moved.name})" if moved else ""))
+    return 0
+
+
+def cmd_coop(a) -> int:
+    from .coop import coop_summary, loan_views
+    ws = _ws(a)
+    if not ws.has_db():
+        print("No coop records yet. Run 'paluwagan import' first.")
+        return 1
+    db = ws.db()
+    try:
+        s = coop_summary(db)
+        p = lambda x: f"{x:>14,.2f}"  # noqa: E731
+        print(f"COOP SUMMARY {s['year']}   ({s['members']} members, {s['non_members']} non-member borrowers)")
+        for label, k in (("Coop savings", "savings"), ("Loan profit", "loan_profit"),
+                         ("Officer incentive", "officer_incentive"), ("Unpaid loans", "unpaid"),
+                         ("Total coop funds", "total_funds"), ("Expected cash on hand", "expected_coh"),
+                         ("Logged cash (in − out, every admin)", "actual_coh")):
+            print(f"  {label:<38}{p(s[k])}")
+        print(f"  {'Shares':<38}{s['shares']:>14}   share per head {s['share_per_head']:,.2f}"
+              f"   officers {s['officers']} × {s['per_officer']:,.2f}")
+        sh = s["sheet"]
+        if sh.get("divisor") and sh["totals"].get("share_per_head"):
+            print(f"  (the Summary sheet divided by {sh['divisor']} shares: {Decimal(sh['totals']['share_per_head']):,.2f} per head)")
+        lo = s["loans"]
+        print(f"\nLOANS  {lo['count']} loans: {lo['active']} active, {lo['overdue']} overdue, {lo['paid']} paid;"
+              f" behind {lo['behind']:,.2f}")
+        for v in sorted((v for v in loan_views(db) if v.status == "overdue"), key=lambda v: -v.behind):
+            print(f"  {v.loan.released}  {v.loan.borrower:<24} balance {p(v.balance)}  behind {p(v.behind)}"
+                  f"  {v.months_behind} month(s)  last due {v.due_date}")
+        print("\nIMPORT REPORT")
+        for c in db.meta_json("import_report", []):
+            print(f"  [{ {'good': 'ok', 'warn': '!!', 'info': '--'}[c['level']] }] {c['title']}")
+    finally:
+        db.close()
     return 0
 
 
@@ -136,15 +191,16 @@ def main(argv=None) -> int:
     if sys.stdout is None or sys.stderr is None:      # windowed (.exe / pythonw): no console
         _log_to((app_home() if is_packaged() else Path.cwd()) / "paluwagan.log")
     cmd = "window"
-    if argv and argv[0] in ("check", "export", "window"):
+    if argv and argv[0] in ("check", "coop", "import", "export", "window"):
         cmd = argv.pop(0)
-    ap = argparse.ArgumentParser(prog="paluwagan", description="Reconcile the Paluwagan sheet with BPI statements.")
+    ap = argparse.ArgumentParser(prog="paluwagan", description="Tugma: the coop's records, checked against BPI statements.")
     ap.add_argument("folder", nargs="?", default=None,
                     help="workspace folder (default: current folder; packaged app: 'workspace' next to the app)")
     ap.add_argument("--workbook", help="path to the .xlsx (default: newest .xlsx in the folder)")
     ap.add_argument("--statements", nargs="+", help="statement PDFs (default: FOLDER/statements/*.pdf)")
     ap.add_argument("--sheet", default="Trans", help="ledger sheet name (default: Trans)")
     ap.add_argument("-o", "--output", help="export: output .xlsx path")
+    ap.add_argument("--yes", action="store_true", help="import: don't ask before importing")
     ap.add_argument("--debug", action="store_true", help="window: allow the web inspector")
     a = ap.parse_args(argv)
     if a.folder is None:
@@ -156,6 +212,10 @@ def main(argv=None) -> int:
         return cmd_check(a)
     if cmd == "export":
         return cmd_export(a)
+    if cmd == "coop":
+        return cmd_coop(a)
+    if cmd == "import":
+        return cmd_import(a)
     from .gui.window import run_window
     run_window(_ws(a), debug=a.debug)
     return 0

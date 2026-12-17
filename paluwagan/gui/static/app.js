@@ -6,7 +6,7 @@ const $ = (s, el = document) => el.querySelector(s);
 const content = () => $("#content");
 const S = {
   page: "files", matchTab: "overview", lastReview: "suggestions", lastDone: "matched", member: null, q: "",
-  memberId: null, memTab: "list", loanTab: "open", loanKind: "", loanQ: "", coop: null,
+  memberId: null, memTab: "list", loanTab: "open", coop: null,
   items: {}, cards: {}, files: null, counts: null,
   f: {}, facets: null, moreFilters: false,
 };
@@ -64,6 +64,7 @@ const ICONS = {
   loans: '<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 9.5v5M18 9.5v5"/>',
   matching: '<path d="M7 7h10M7 7l3-3M7 7l3 3"/><path d="M17 17H7M17 17l-3-3M17 17l-3 3"/>',
   entries: '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+  release: '<path d="M4 6h11M4 12h8M4 18h5"/><path d="M17 10v10M14 17l3 3 3-3"/>',
   audit: '<path d="M12 3l7.5 3v5.5c0 4.6-3.2 8.3-7.5 9.5-4.3-1.2-7.5-4.9-7.5-9.5V6z"/><path d="M8.8 12l2.2 2.2 4.4-4.4"/>',
   files: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   summary: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
@@ -122,14 +123,16 @@ async function refreshBadges() {
       rb.classList.toggle("hot", n > 0);
       $("#subtitle").dataset.period = range(s.start, s.end);
     }
-    const lb = $("#b-loans");
-    lb.classList.add("hidden");
+    const lb = $("#b-loans"), rb2 = $("#b-rel");
+    lb.classList.add("hidden"); rb2.classList.add("hidden");
     if (f.coop && f.coop.db) {
       const c = S.coop = await call("coop");
       const od = c.loans ? c.loans.overdue : 0;
       lb.textContent = od;
       lb.classList.toggle("hidden", !od);
       lb.classList.toggle("hot", od > 0);
+      rb2.textContent = c.requestsWaiting || 0;
+      rb2.classList.toggle("hidden", !c.requestsWaiting);
     }
   } catch (e) { /* toast already shown */ }
 }
@@ -549,6 +552,7 @@ const IC = {
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/>',
   down: '<path d="M12 4v12M6.5 10.5 12 16l5.5-5.5M5 20h14"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/>',
 };
 const ic = (k, sz = 15) => k === "peso" ? `<span class="i glyph" style="width:${sz}px">₱</span>` : `<svg class="i" width="${sz}" height="${sz}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${IC[k]}</svg>`;
 
@@ -905,29 +909,27 @@ PAGES.loans = async function () {
   const all = res.loans;
   const n = { open: all.filter(x => x.status !== "paid").length, overdue: all.filter(x => x.status === "overdue").length,
     paid: all.filter(x => x.status === "paid").length, all: all.length };
-  const q = S.loanQ.trim().toLowerCase();
+  S.lf = S.lf || {};
+  const q = (S.lf.q || "").trim().toLowerCase(), kind = S.lf.kind || "";
   const rows = all.filter(x => (S.loanTab === "all" || (S.loanTab === "open" ? x.status !== "paid" : x.status === S.loanTab))
-    && (!S.loanKind || (S.loanKind === "member" ? x.membership.toLowerCase().startsWith("member") : !x.membership.toLowerCase().startsWith("member")))
+    && (!kind || (kind === "member" ? x.membership.toLowerCase().startsWith("member") : !x.membership.toLowerCase().startsWith("member")))
     && (!q || x.borrower.toLowerCase().includes(q)))
     .sort((a, b) => S.loanTab === "paid" || S.loanTab === "all" ? b.released.localeCompare(a.released) : cents(b.behind) - cents(a.behind) || a.released.localeCompare(b.released));
   const sum = k => rows.reduce((t, x) => t + cents(x[k]), 0);
   setTitle("Loans", `${plural(all.length, "loan")} · term in months, paid monthly`);
   content().innerHTML = `<div class="page">
     <nav class="tabbar">${LOAN_TABS.map(([k, l]) => `<button class="tb ${S.loanTab === k ? "on" : ""}" data-act="loanTab" data-tab="${k}">${l}<span class="n">${n[k]}</span></button>`).join("")}</nav>
-    <div class="fbar" style="margin-bottom:12px"><div class="seg">${[["", "Everyone"], ["member", "Members"], ["non", "Non-members"]].map(([v, l]) =>
-      `<button class="${S.loanKind === v ? "on" : ""}" data-act="loanKind" data-v="${v}">${l}</button>`).join("")}</div>
-      <input class="f" id="loan-q" placeholder="Find a borrower…" value="${esc(S.loanQ)}" style="max-width:260px;margin-left:10px">
-      <div class="grow"></div><button class="btn primary" data-act="newLoan">+ New loan</button></div>
+    ${tbar([tSeg("lf", "kind", [["", "Everyone"], ["member", "Members"], ["non", "Non-members"]]), tSearch("lf", "Find a borrower…")])}
     <div class="card"><div class="lhd"><div class="lt"><h2>${LOAN_TABS.find(t => t[0] === S.loanTab)[1]}</h2>
       <span class="lcount">${plural(rows.length, "loan")} · ${pesoC(sum("principal"))} released · ${pesoC(sum("balance"))} still owed</span></div></div>
       <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Released</th><th>Borrower</th><th class="r">Principal</th><th class="r">Term</th>
         <th class="r">Total</th><th class="r">Paid</th><th class="r">Balance</th><th>Status</th>${res.statementsReady ? "<th>Release in bank</th>" : ""}</tr></thead><tbody>
       ${rows.map(x => `<tr class="click" data-act="openLoan" data-id="${x.id}">
-        <td>${d(x.released)}</td><td><b>${esc(x.borrower)}</b><div class="small muted">${esc(x.membership)}${x.row ? ` · Loans row ${x.row}` : ""}</div></td>
+        <td class="nw">${d(x.released)}</td><td><b>${esc(x.borrower)}</b><div class="small muted">${esc(x.membership)}${x.row ? ` · Loans row ${x.row}` : ""}</div></td>
         <td class="r num">${peso(x.principal)}</td><td class="r num">${x.term} mo</td><td class="r num">${peso(x.total)}</td>
         <td class="r num">${peso(x.paid)}</td><td class="r num">${cents(x.balance) > 0 ? `<b>${peso(x.balance)}</b>` : '<span class="muted">–</span>'}</td>
-        <td>${loanPill(x)}${x.notes.length ? ' <span class="pill warn" title="' + esc(x.notes.join("\n")) + '">!</span>' : ""}</td>
-        ${res.statementsReady ? `<td>${x.releaseTxn ? bankPill(x.releaseBank) : '<span class="pill warn">No release row</span>'}</td>` : ""}</tr>`).join("")
+        <td class="nw">${loanPill(x)}${x.notes.length ? ' <span class="pill warn" title="' + esc(x.notes.join("\n")) + '">!</span>' : ""}</td>
+        ${res.statementsReady ? `<td class="nw">${x.releaseTxn ? bankPill(x.releaseBank) : '<span class="pill warn">No release row</span>'}</td>` : ""}</tr>`).join("")
         || `<tr><td colspan="9" class="muted">No loans here.</td></tr>`}
       </tbody></table></div></div>
     ${res.unlinked.length ? `<div class="card"><div class="lhd"><div class="lt"><h2>Money released with no loan</h2>
@@ -938,8 +940,6 @@ PAGES.loans = async function () {
         <td><button class="lnk" data-act="openEntry" data-id="${esc(x.id)}">${x.row ? `Trans row ${x.row}` : esc(x.id)}</button></td><td>${bankPill(x.bank)}</td></tr>`).join("")}
       </tbody></table></div></div>` : ""}
   </div>`;
-  const inp = $("#loan-q");
-  inp.addEventListener("input", () => { clearTimeout(S.loanTimer); S.loanTimer = setTimeout(() => { S.loanQ = inp.value; PAGES.loans().then(() => { const i = $("#loan-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 250); });
 };
 
 async function openLoan(id) {
@@ -998,9 +998,9 @@ PAGES.members = async function () {
   if (!S.memberId || !ms.some(m => m.id === S.memberId)) S.memberId = (mem[0] || non[0] || {}).id || null;
   const row = m => `<tr class="click ${m.id === S.memberId ? "sel" : ""}" data-act="memberId" data-id="${m.id}">
       <td><b>${esc(m.name)}</b>${m.officer ? ' <span class="pill info">officer</span>' : ""}
-        <div class="small muted">${m.kind === "member" ? `${shareTxt(m.shares)} · ${peso(m.savings)}` : plural(m.loans, "loan")}${m.bankNames.length ? " · " + m.bankNames.map(esc).join(", ") : ""}</div></td>
+        <div class="small muted">${m.kind === "member" ? `${shareTxt(m.shares)} · ${peso(m.savings)}` : plural(m.loans, "loan")}</div></td>
       <td class="r">${m.overdue ? `<span class="pill bad">${peso(m.owed)}</span>` : cents(m.owed) ? `<span class="pill warn">${peso(m.owed)}</span>` : ""}</td></tr>`;
-  content().innerHTML = `<div class="page"><div class="tabrow">${memTabs()}<button class="btn sm primary" data-act="addMember">+ New member</button></div><div class="split">
+  content().innerHTML = `<div class="page">${memTabs()}<div class="split">
     <div class="card"><div class="scroll"><table class="t"><thead><tr><th>Member</th><th class="r">Owes</th></tr></thead><tbody>
       ${mem.map(row).join("")}
       ${non.length ? `<tr class="grp"><td colspan="2">Non-member borrowers</td></tr>${non.map(row).join("")}` : ""}
@@ -1035,8 +1035,9 @@ async function renderCoopMember(id) {
   S.mem = m;
   el.innerHTML = `<div class="hd" style="padding-bottom:6px"><h2>${esc(m.name)}</h2>
       <span class="pill ${m.kind === "member" ? "good" : ""}">${m.kind === "member" ? "Member" : "Non-member"}</span>${m.officer ? ' <span class="pill info">Officer</span>' : ""}
-      <div class="right btns">${m.kind === "member" ? `<button class="btn sm primary" data-act="memSavings">+ Savings</button>` : ""}
-        <button class="btn sm" data-act="memLoan">+ Loan</button><button class="btn sm" data-act="editMember">Edit…</button>
+      <div class="right btns">${m.kind === "member" ? `<button class="btn sm" data-act="memSavings">Record savings</button>` : ""}
+        <button class="btn sm" data-act="memLoan">Release loan</button><button class="btn sm" data-act="holdMember">Hold…</button>
+        <button class="btn sm" data-act="editMember">Edit…</button>
         ${m.kind === "member" ? `<button class="btn sm" data-act="adjustSav" title="Correct a credit with no money behind it">Correct savings…</button>` : ""}</div></div>
     <div class="bd" style="padding-top:6px">
       ${m.note ? `<p class="small muted" style="margin:0 0 10px">${esc(m.note)}</p>` : ""}
@@ -1045,15 +1046,10 @@ async function renderCoopMember(id) {
       <p class="small" style="margin:0">${m.bankNames.length ? m.bankNames.map(esc).join(", ") : '<span class="muted">None yet.</span>'}
         <button class="lnk" data-act="goNames">Set on the Bank names tab</button></p>
       <details style="margin-top:14px"><summary class="lnk" style="font-weight:600">History of changes (${m.history.length})</summary><div style="margin-top:8px">${histHtml(m.history, { ids: true })}</div></details>
-      <h3 style="font-size:14px;margin:18px 0 6px">Entries · ${plural(m.entries.length, "entry", "entries")}</h3></div>
-    <div class="list">${m.entries.map(x => m.statementsReady && x.ref ? rowHtml(x) : plainEntry(x)).join("") || '<div class="empty">No entries.</div>'}</div>`;
-}
-function plainEntry(x) {
-  return `<div class="ri"><div class="ri-date">${x.date ? d(x.date) : esc(x.dateRaw || "")}</div><div class="ri-main">
-    <div class="ri-title"><span class="dir ${x.dir}">${x.dir.toUpperCase()}</span><span class="t">${esc(x.what)}</span></div>
-    <div class="ri-sub">${x.admin ? "Logged by " + esc(x.admin) : ""}${x.sheetNote ? " · “" + esc(x.sheetNote) + "”" : ""}</div>
-    <div class="ri-links"><button class="ref" data-act="openEntry" data-id="${esc(x.id)}">${ic("sheet", 12)}${x.row ? `Trans row ${x.row}` : `Entry ${esc(x.id)}`}</button></div></div>
-    <div class="ri-amt num">${peso(x.amount)}</div><div class="ri-acts"></div></div>`;
+      <h3 style="font-size:14px;margin:18px 0 6px">Entries · ${plural(m.entries.length, "entry", "entries")}</h3>
+      ${entriesTable(m.entries.slice().reverse().map(x => ({ id: x.id, date: x.date, dateRaw: x.dateRaw, type: x.what, dir: x.dir, amount: x.amount,
+        admin: x.admin, row: x.row, note: x.sheetNote, bank: x.status ? ({ matched: "in bank", linked: "in bank", "unmatched-sheet": "not in bank", suggested: "possible match",
+        ignored: "set aside", "no statement": "no statement", unavailable: "no statement" })[x.status] || "" : "" })), m.statementsReady, { noMember: true, compact: true })}</div>`;
 }
 
 // before the coop records exist: members as they appear in the entries
@@ -1216,7 +1212,8 @@ function reasonField(label = "Why are you changing this?") {
 const ENTRY_KINDS = [
   ["Savings", "Savings deposit", "A member's savings for a month"],
   ["Loan Payments", "Loan payment", "A borrower paying back part of a loan"],
-  ["loan", "New loan", "Release a loan (records the money going out too)"],
+  ["request", "Loan request", "Someone asks for a loan: they join the release queue"],
+  ["loan", "New loan", "Release a loan now (records the money going out too)"],
   ["Other money in", "Other money in", "Any other money received"],
   ["Other money out", "Other money out", "Any other money paid out"],
   ["transfer charges", "Transfer charge", "A bank or e-wallet transfer fee"],
@@ -1232,6 +1229,7 @@ async function newMenu() {
     const k = b.dataset.k;
     closeModal();
     if (k === "loan") loanForm();
+    else if (k === "request") requestForm();
     else if (k === "member") memberForm();
     else entryForm({ type: k });
   }));
@@ -1248,7 +1246,7 @@ async function entryForm({ type, entry = null, memberId = null, loanId = null })
   const date = e.date || TODAY();
   const body = `
     ${entry ? `<p class="small muted" style="margin:0 0 6px">${esc(entry.id)} · ${esc(t)}${entry.row ? ` · imported from Trans row ${entry.row}` : " · entered in Tugma"}</p>` : ""}
-    <div class="frow"><div><label class="f">Date</label><input class="f" type="date" id="f-date" value="${esc(date)}"></div>
+    <div class="fgrid"><div><label class="f">Date</label><input class="f" type="date" id="f-date" value="${esc(date)}"></div>
       <div><label class="f">Amount (₱)</label><input class="f num" id="f-amount" inputmode="decimal" value="${e.amount ? esc(e.amount) : ""}" placeholder="0.00" autocomplete="off"></div></div>
     ${isPay ? (entry
       ? `<label class="f">Loan</label><div class="small">${esc(entry.member)} · loan ${esc(String(entry.loanId))} <span class="muted">(void and re-enter to move it to another loan)</span></div>`
@@ -1256,7 +1254,7 @@ async function entryForm({ type, entry = null, memberId = null, loanId = null })
           `<option value="${l.id}" ${Number(loanSel) === l.id ? "selected" : ""}>${esc(l.borrower)} · released ${d(l.released)} · ${peso(l.balance)} left${l.status === "overdue" ? " · overdue" : ""}</option>`).join("")}</select>
         <div class="small muted" id="f-loanhint" style="margin-top:4px"></div>`)
     : `<label class="f">${isSav ? "Member" : "Member (optional)"}</label><select class="f" id="f-member">${personOptions(fd, e.memberId || memberId, isSav)}</select>`}
-    ${isSav ? `<div class="frow"><div><label class="f">Savings for</label><select class="f" id="f-month">${MONTH_OPTS(e.month ?? new Date(date).getMonth() + 1)}</select></div>
+    ${isSav ? `<div class="fgrid"><div><label class="f">Savings for</label><select class="f" id="f-month">${MONTH_OPTS(e.month ?? new Date(date).getMonth() + 1)}</select></div>
       <div><label class="f">Coop year</label><input class="f num" id="f-year" value="${esc(String(e.year || fd.year))}" inputmode="numeric"></div></div>` : ""}
     <label class="f">Logged by <span class="muted">(who received or paid the money)</span></label>
     <input class="f" id="f-admin" list="admin-list" value="${esc(e.admin ?? fd.user)}" autocomplete="off"><datalist id="admin-list">${fd.admins.map(a => `<option value="${esc(a)}">`).join("")}</datalist>
@@ -1311,11 +1309,11 @@ async function loanForm(loan = null, memberId = null) {
       <label class="f">Borrower</label>
       ${loan ? `<select class="f" id="l-member">${personOptions(fd, l.memberId)}</select>`
         : `<select class="f" id="l-member">${personOptions(fd, memberId).replace("No one in particular", "Choose…")}<option value="new">+ Someone new…</option></select>
-           <div id="l-newrow" class="hidden"><div class="frow"><div><label class="f">New borrower's name</label><input class="f" id="l-newname" autocomplete="off"></div>
+           <div id="l-newrow" class="hidden"><div class="fgrid"><div><label class="f">New borrower's name</label><input class="f" id="l-newname" autocomplete="off"></div>
              <div><label class="f">They are</label><select class="f" id="l-kind"><option value="non-member">a non-member</option><option value="member">a member</option></select></div></div></div>`}
-      <div class="frow"><div><label class="f">Released on</label><input class="f" type="date" id="l-date" value="${esc(l.released || TODAY())}"></div>
+      <div class="fgrid"><div><label class="f">Released on</label><input class="f" type="date" id="l-date" value="${esc(l.released || TODAY())}"></div>
         <div><label class="f">Principal (₱)</label><input class="f num" id="l-principal" inputmode="decimal" value="${esc(l.principal || "")}" placeholder="0.00" autocomplete="off"></div></div>
-      <div class="frow"><div><label class="f">Term (months, paid monthly)</label><input class="f num" id="l-term" inputmode="numeric" value="${esc(String(l.term || ""))}" placeholder="e.g. 3"></div>
+      <div class="fgrid"><div><label class="f">Term (months, paid monthly)</label><input class="f num" id="l-term" inputmode="numeric" value="${esc(String(l.term || ""))}" placeholder="e.g. 3"></div>
         <div><label class="f">Transfer charge (₱, optional)</label><input class="f num" id="l-charge" inputmode="decimal" value="${cents(l.charge || "0") ? esc(l.charge) : ""}" placeholder="0.00"></div></div>
       <div class="calc" id="l-calc"></div>
       ${loan ? "" : `<label class="toggle"><input type="checkbox" id="l-release" checked> Also record the release (money out) as an entry</label>
@@ -1367,7 +1365,7 @@ async function memberForm(m = null) {
   modal({
     title: m ? `Edit ${esc(m.name)}` : "New member", ok: m ? "Save changes" : "Add",
     body: `<label class="f">Name</label><input class="f" id="m-name" value="${esc(m ? m.name : "")}" autocomplete="off">
-      <div class="frow"><div><label class="f">They are</label><select class="f" id="m-kind">
+      <div class="fgrid"><div><label class="f">They are</label><select class="f" id="m-kind">
           <option value="member" ${!m || m.kind === "member" ? "selected" : ""}>a member (has savings and shares)</option>
           <option value="non-member" ${m && m.kind !== "member" ? "selected" : ""}>a non-member (borrows only)</option></select></div>
         <div><label class="f">Shares</label><input class="f num" id="m-shares" inputmode="decimal" value="${esc(m ? String(Number(m.shares)) : "1")}"></div></div>
@@ -1404,7 +1402,7 @@ async function adjustForm(m) {
     title: `Correct ${esc(m.name)}'s savings`, ok: "Save correction",
     body: `<p class="small" style="margin:0 0 6px">Use this only for a credit with no money behind it, for example a mistake carried over from the sheet.
         For money the member paid, record a <b>Savings deposit</b> instead, so it can be checked against the bank.</p>
-      <div class="frow"><div><label class="f">Month</label><select class="f" id="a-month">${MONTH_OPTS(new Date().getMonth() + 1)}</select></div>
+      <div class="fgrid"><div><label class="f">Month</label><select class="f" id="a-month">${MONTH_OPTS(new Date().getMonth() + 1)}</select></div>
         <div><label class="f">Coop year</label><input class="f num" id="a-year" value="${esc(String(m.year))}" inputmode="numeric"></div>
         <div><label class="f">Change (₱, minus to reduce)</label><input class="f num" id="a-amount" inputmode="decimal" placeholder="-500.00" autocomplete="off"></div></div>
       ${reasonField("Why?")}`,
@@ -1429,7 +1427,8 @@ function voidForm({ what, detail, onVoid }) {
 
 // ------------------------------------------------------------------ change history (audit entries)
 const ACTION_TXT = { add: "Added", edit: "Changed", void: "Voided", adjust: "Corrected", link: "Linked", import: "Imported",
-  upgrade: "Upgraded", pin: "PIN changed", "pin cleared": "PIN cleared" };
+  upgrade: "Upgraded", pin: "PIN changed", "pin cleared": "PIN cleared", release: "Released", cancel: "Cancelled", reopen: "Reopened",
+  move: "Moved", hold: "Put on hold", lift: "Hold lifted", set: "Set", remove: "Removed" };
 function histHtml(list, opts = {}) {
   if (!list || !list.length) return '<p class="muted small" style="margin:0">No changes recorded.</p>';
   return `<ol class="hist">${list.map(h => `<li class="h-${esc(h.action)}">
@@ -1476,39 +1475,33 @@ async function openEntry(id) {
 
 // ------------------------------------------------------------------ entries page
 const ENTRY_SHOW = [["active", "Current"], ["app", "Entered in Tugma"], ["edited", "Changed"], ["voided", "Voided"], ["all", "All"]];
+const TYPE_TXT = { "Loan Payments": "Loan payment", Loans: "Loan release", "transfer charges": "Transfer charge", Savings: "Savings" };
+const typeTxt = t => TYPE_TXT[t] || t;
+function entriesTable(rows, statementsReady, opts = {}) {
+  return `<table class="t"><thead><tr><th>Date</th><th>Type</th>${opts.noMember ? "" : "<th>Member</th>"}<th class="r">In</th><th class="r">Out</th>
+      ${opts.compact ? "" : "<th>By</th><th>Source</th>"}${statementsReady ? "<th>Bank</th>" : ""}<th></th></tr></thead><tbody>
+    ${rows.map(x => `<tr class="click ${x.voided ? "voided" : ""}" data-act="openEntry" data-id="${esc(x.id)}">
+      <td class="nw">${x.date ? d(x.date) : esc(x.dateRaw || "")}</td><td class="nw">${esc(typeTxt(x.type))}</td>
+      ${opts.noMember ? "" : `<td><b>${esc(x.member || "")}</b>${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ""}</td>`}
+      <td class="r num nw">${x.dir === "in" ? peso(x.amount) : ""}</td><td class="r num nw">${x.dir === "out" ? peso(x.amount) : ""}</td>
+      ${opts.compact ? "" : `<td class="nw">${esc(x.admin || "")}</td><td class="nw small muted">${x.row ? `Trans row ${x.row}` : esc(x.id)}</td>`}
+      ${statementsReady ? `<td class="nw">${bankPill(x.bank)}</td>` : ""}
+      <td class="nw">${x.voided ? '<span class="pill bad">voided</span>' : x.edited ? '<span class="pill info">changed</span>' : x.source === "app" ? '<span class="pill good">new</span>' : ""}</td></tr>`).join("")
+      || `<tr><td colspan="9" class="empty-row">No entries here.</td></tr>`}</tbody></table>`;
+}
 PAGES.entries = async function () {
   S.ef = S.ef || { show: "active" };
   const res = await call("entries", S.ef);
   if (res.noDb) { setTitle("Entries", ""); content().innerHTML = noDbHtml("Entries are the coop's money in and out."); return; }
-  setTitle("Entries", "Every peso in and out · imported from the workbook or entered in Tugma");
+  setTitle("Entries", "Every peso in and out, imported from the workbook or entered in Tugma");
   const rows = res.entries;
   const tin = rows.filter(x => x.dir === "in" && !x.voided).reduce((t, x) => t + cents(x.amount), 0);
   const tout = rows.filter(x => x.dir === "out" && !x.voided).reduce((t, x) => t + cents(x.amount), 0);
   content().innerHTML = `<div class="page">
-    <div class="fbar" style="margin-bottom:12px;flex-wrap:wrap;gap:8px">
-      <div class="seg">${ENTRY_SHOW.map(([k, l]) => `<button class="${S.ef.show === k ? "on" : ""}" data-act="eshow" data-v="${k}">${l}</button>`).join("")}</div>
-      <select class="f" id="e-type" style="max-width:190px"><option value="">Any type</option>${res.types.map(t => `<option ${S.ef.type === t ? "selected" : ""}>${esc(t)}</option>`).join("")}</select>
-      <input class="f" type="date" id="e-from" value="${esc(S.ef.from || "")}" style="max-width:150px" title="From">
-      <input class="f" type="date" id="e-to" value="${esc(S.ef.to || "")}" style="max-width:150px" title="To">
-      <input class="f" id="e-q" placeholder="Name, amount, note, id…" value="${esc(S.ef.q || "")}" style="max-width:220px">
-      <div class="grow"></div><button class="btn primary" data-act="newEntry">+ New</button></div>
-    <div class="card"><div class="lhd"><div class="lt"><h2>${ENTRY_SHOW.find(s => s[0] === S.ef.show)[1]} entries</h2>
+    ${tbar([tSeg("ef", "show", ENTRY_SHOW), tSel("ef", "type", "sliders", "Any type", res.types.map(t => [t, typeTxt(t)])), tDates("ef"), tSearch("ef", "Name, amount, note, id…")])}
+    <div class="card"><div class="lhd"><div class="lt"><h2>${ENTRY_SHOW.find(x => x[0] === (S.ef.show || "active"))[1]} entries</h2>
       <span class="lcount">${plural(res.total, "entry", "entries")}${res.total > rows.length ? ` (first ${rows.length} shown)` : ""} · ${pesoC(tin)} in · ${pesoC(tout)} out</span></div></div>
-      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Date</th><th>Type</th><th>Member</th><th class="r">In</th><th class="r">Out</th>
-        <th>Logged by</th><th>Source</th>${res.statementsReady ? "<th>Bank</th>" : ""}<th></th></tr></thead><tbody>
-      ${rows.map(x => `<tr class="click ${x.voided ? "voided" : ""}" data-act="openEntry" data-id="${esc(x.id)}">
-        <td>${x.date ? d(x.date) : esc(x.dateRaw || "")}</td><td>${esc(x.type)}</td><td><b>${esc(x.member || "")}</b>${x.note ? `<div class="small muted">${esc(x.note)}</div>` : ""}</td>
-        <td class="r num">${x.dir === "in" ? peso(x.amount) : ""}</td><td class="r num">${x.dir === "out" ? peso(x.amount) : ""}</td>
-        <td>${esc(x.admin || "")}</td><td class="small muted">${x.row ? `Trans row ${x.row}` : esc(x.id)}</td>
-        ${res.statementsReady ? `<td>${bankPill(x.bank)}</td>` : ""}
-        <td>${x.voided ? '<span class="pill bad">voided</span>' : x.edited ? '<span class="pill info">changed</span>' : x.source === "app" ? '<span class="pill good">new</span>' : ""}</td></tr>`).join("")
-        || `<tr><td colspan="9" class="muted">No entries here.</td></tr>`}
-      </tbody></table></div></div></div>`;
-  const upd = (k, v) => { S.ef[k] = v; clearTimeout(S.eTimer); S.eTimer = setTimeout(() => PAGES.entries().then(() => { if (k === "q") { const i = $("#e-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }), k === "q" ? 300 : 0); };
-  $("#e-type").addEventListener("change", e => upd("type", e.target.value));
-  $("#e-from").addEventListener("change", e => upd("from", e.target.value));
-  $("#e-to").addEventListener("change", e => upd("to", e.target.value));
-  $("#e-q").addEventListener("input", e => upd("q", e.target.value));
+      <div class="bd" style="padding-top:4px">${entriesTable(rows, res.statementsReady)}</div></div></div>`;
 };
 
 // ------------------------------------------------------------------ audit log page
@@ -1533,25 +1526,304 @@ PAGES.audit = async function () {
     <p class="small muted" style="margin:10px 0 0">Fingerprint <b class="num" style="letter-spacing:.5px">${esc(c.fingerprint)}</b>.
       Each change is chained to the one before it, so editing the file outside the app shows up here. Note the fingerprint down now and then, or share it in the group chat:
       if the log were ever rebuilt from scratch, it wouldn't match. <button class="lnk" data-act="copyFp" data-fp="${esc(c.fingerprint)}">Copy</button></p></div></div>`;
-  const sel = (id, label, opts, cur, fmt = x => x) => `<select class="f" id="${id}" style="max-width:180px"><option value="">${label}</option>${opts.map(o => `<option value="${esc(o)}" ${cur === o ? "selected" : ""}>${esc(fmt(o))}</option>`).join("")}</select>`;
-  const WHAT = { transactions: "Entries", loans: "Loans", loan_payments: "Loan payments", savings_credits: "Savings credits", members: "Members", users: "People", records: "All records" };
+  const WHAT = { transactions: "Entries", loans: "Loans", loan_payments: "Loan payments", savings_credits: "Savings credits", members: "Members",
+    loan_requests: "Loan requests", payouts: "Payouts", holds: "Holds", rotation: "Rotation", settings: "Settings", users: "People", records: "All records" };
   content().innerHTML = `<div class="page">${integrity}
-    <div class="fbar" style="margin:4px 0 12px;flex-wrap:wrap;gap:8px">
-      ${sel("a-user", "Anyone", res.users, S.af.user)}
-      ${sel("a-action", "Any change", res.actions, S.af.action, a => ACTION_TXT[a] || a)}
-      ${sel("a-entity", "Anything", Object.keys(WHAT), S.af.entity, k => WHAT[k])}
-      <input class="f" type="date" id="a-from" value="${esc(S.af.from || "")}" style="max-width:150px">
-      <input class="f" type="date" id="a-to" value="${esc(S.af.to || "")}" style="max-width:150px">
-      <input class="f" id="a-q" placeholder="Id, reason, name, amount…" value="${esc(S.af.q || "")}" style="max-width:220px"></div>
+    ${tbar([tSel("af", "user", "user", "Anyone", res.users.map(u => [u, u])), tSel("af", "action", "sliders", "Any change", res.actions.map(a => [a, ACTION_TXT[a] || a])),
+      tSel("af", "entity", "sheet", "Anything", Object.entries(WHAT)), tDates("af"), tSearch("af", "Id, reason, name, amount…")])}
     <div class="card"><div class="lhd"><div class="lt"><h2>Changes</h2><span class="lcount">${plural(res.total, "change")}, newest first</span></div></div>
       <div class="bd">${histHtml(res.entries, { ids: true })}
       ${res.total > res.offset + res.entries.length || res.offset ? `<div class="btns" style="margin-top:12px">
         ${res.offset ? `<button class="btn sm" data-act="apage" data-o="${Math.max(res.offset - 200, 0)}">← Newer</button>` : ""}
         ${res.total > res.offset + res.entries.length ? `<button class="btn sm" data-act="apage" data-o="${res.offset + 200}">Older →</button>` : ""}</div>` : ""}</div></div></div>`;
-  const upd = (k, v) => { S.af[k] = v; S.af.offset = 0; clearTimeout(S.aTimer); S.aTimer = setTimeout(() => PAGES.audit().then(() => { if (k === "q") { const i = $("#a-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }), k === "q" ? 300 : 0); };
-  [["a-user", "user"], ["a-action", "action"], ["a-entity", "entity"], ["a-from", "from"], ["a-to", "to"]].forEach(([id, k]) => $("#" + id).addEventListener("change", e => upd(k, e.target.value)));
-  $("#a-q").addEventListener("input", e => upd("q", e.target.value));
 };
+
+// ------------------------------------------------------------------ page toolbar (one look for every list page)
+// state lives in S[st] (e.g. S.ef for Entries); dropdowns use the same popover as the bank filters
+function tbar(parts, right = "") {
+  return `<div class="filters"><div class="frow">${parts.filter(Boolean).join("")}<span class="grow"></span>${right}</div></div>`;
+}
+function tSeg(st, k, opts) {
+  const cur = S[st][k] || "";
+  return `<div class="seg">${opts.map(([v, l]) => `<button class="${cur === v ? "on" : ""}" data-act="tset" data-st="${st}" data-k="${k}" data-v="${esc(v)}">${l}</button>`).join("")}</div>`;
+}
+function tSel(st, k, icon, anyLabel, opts) {
+  const cur = S[st][k] || "", name = `t:${st}:${k}`;
+  const lab = cur ? (opts.find(o => o[0] === cur) || [cur, cur])[1] : anyLabel;
+  return `<div class="ddwrap"><button class="fbtn ${cur ? "set" : ""} ${S.pop === name ? "open" : ""}" data-act="tpop" data-v="${name}">${ic(icon)}<span>${esc(lab)}</span>${ic("chev", 13)}</button>
+    ${S.pop === name ? `<div class="pop"><div class="plist">${[["", anyLabel], ...opts].map(([v, l]) =>
+      `<button class="popt ${cur === v ? "on" : ""}" data-act="tset" data-st="${st}" data-k="${k}" data-v="${esc(v)}">${esc(l)}</button>`).join("")}</div></div>` : ""}</div>`;
+}
+function tDates(st) {
+  const f = S[st], name = `t:${st}:dates`;
+  const t = new Date(), y = t.getFullYear(), m = t.getMonth();
+  const iso = dt => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  const pre = [["This month", iso(new Date(y, m, 1)), iso(new Date(y, m + 1, 0))], ["Last month", iso(new Date(y, m - 1, 1)), iso(new Date(y, m, 0))],
+    ["Last 3 months", iso(new Date(y, m - 2, 1)), iso(new Date(y, m + 1, 0))], [`This year (${y})`, `${y}-01-01`, `${y}-12-31`]];
+  const hit = pre.find(p => p[1] === f.from && p[2] === f.to);
+  const lab = !f.from && !f.to ? "Any dates" : hit ? hit[0] : f.from && f.to ? range(f.from, f.to) : f.from ? "From " + d(f.from) : "Until " + d(f.to);
+  return `<div class="ddwrap"><button class="fbtn ${f.from || f.to ? "set" : ""} ${S.pop === name ? "open" : ""}" data-act="tpop" data-v="${name}">${ic("cal")}<span>${esc(lab)}</span>${ic("chev", 13)}</button>
+    ${S.pop === name ? `<div class="pop">
+      <div class="ph">Quick pick</div>
+      <button class="popt ${!f.from && !f.to ? "on" : ""}" data-act="tdates" data-st="${st}" data-from="" data-to="">Any dates</button>
+      ${pre.map(p => `<button class="popt ${hit === p ? "on" : ""}" data-act="tdates" data-st="${st}" data-from="${p[1]}" data-to="${p[2]}">${p[0]}</button>`).join("")}
+      <div class="ph">Your own dates</div>
+      <label class="pl">From<input class="f" type="date" id="tp-from" value="${esc(f.from || "")}"></label>
+      <label class="pl">To<input class="f" type="date" id="tp-to" value="${esc(f.to || "")}"></label>
+      <button class="btn primary sm" data-act="tdatesapply" data-st="${st}">Apply</button></div>` : ""}</div>`;
+}
+function tSearch(st, placeholder) {
+  return `<label class="tsearch">${ic("search", 14)}<input id="ts-${st}" data-st="${st}" placeholder="${esc(placeholder)}" value="${esc(S[st].q || "")}" autocomplete="off"></label>`;
+}
+// typing in a toolbar search box: re-render the page after a pause, keeping the caret
+document.addEventListener("input", e => {
+  const st = e.target.dataset && e.target.dataset.st;
+  if (!st || !e.target.id.startsWith("ts-")) return;
+  S[st].q = e.target.value;
+  clearTimeout(S.tsTimer);
+  S.tsTimer = setTimeout(() => go(S.page).then(() => { const i = $("#ts-" + st); if (i) { i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }), 280);
+});
+
+// ------------------------------------------------------------------ release page
+const REL_TABS = [["requests", "Loan requests"], ["payout", "Year-end payout"], ["holds", "On hold"], ["rules", "Order & rules"]];
+const HOLD_PILL = { overdue: "bad", savings: "warn", bank: "warn", manual: "holder" };
+function holdPills(hs, full = false) {
+  return hs.map(h => full
+    ? `<div class="hold"><span class="pill ${HOLD_PILL[h.kind]}">${esc(h.label)}</span> <span class="small">${esc(h.text)}</span></div>`
+    : `<span class="pill ${HOLD_PILL[h.kind]}" title="${esc(h.text)}">${esc(h.label)}</span>`).join(full ? "" : " ");
+}
+function queueStatus(x) {
+  if (x.status === "released") return '<span class="pill good">Released</span>';
+  if (x.status === "cancelled") return '<span class="pill">Cancelled</span>';
+  if (x.holds.length) return `<div class="nw">${holdPills(x.holds)}</div>`;
+  return x.nextUp ? '<span class="pill good">Next up</span>' : '<span class="pill info">Waiting</span>';
+}
+PAGES.release = async function () {
+  S.relTab = S.relTab || "requests";
+  const r = S.rel = await call("release_page");
+  if (r.noDb) { setTitle("Release", ""); content().innerHTML = noDbHtml("Releases come from the coop records."); return; }
+  setTitle("Release", "Who gets money first, and who is held back");
+  const waitL = r.loans.filter(x => x.status === "waiting"), waitP = r.payouts.filter(x => x.status === "waiting");
+  const n = { requests: waitL.length, payout: waitP.length, holds: r.held.length, rules: null };
+  const tabs = `<nav class="tabbar">${REL_TABS.map(([k, l]) => `<button class="tb ${S.relTab === k ? "on" : ""}" data-act="relTab" data-tab="${k}">${l}${n[k] !== null ? `<span class="n">${n[k]}</span>` : ""}</button>`).join("")}</nav>`;
+  const body = { requests: relRequests, payout: relPayout, holds: relHolds, rules: relRules }[S.relTab](r);
+  content().innerHTML = `<div class="page">${tabs}${body}</div>`;
+};
+const orderNote = (r, k) => `<button class="lnk" data-act="relTab" data-tab="rules">${esc(r.modes[r.settings[k]])}</button>`;
+function relRequests(r) {
+  const wait = r.loans.filter(x => x.status === "waiting"), done = r.loans.filter(x => x.status !== "waiting");
+  const nxt = wait.find(x => x.nextUp);
+  const manual = r.settings.order_loans === "manual";
+  const tile = (k, v, dsc, txt = false) => `<div class="card tile"><div class="k">${k}</div><div class="v ${txt ? "txt" : "num"}">${v}</div><div class="d">${dsc}</div></div>`;
+  const rows = wait.map((x, i) => `<tr class="${x.nextUp ? "next" : ""}">
+      <td class="r num muted">${x.place}</td><td class="nw">${d(x.requested)}</td>
+      <td><b>${esc(x.name)}</b><div class="small muted">${x.kind === "member" ? "Member" : "Non-member"}${x.note ? " · " + esc(x.note) : ""}</div></td>
+      <td class="r num">${peso(x.amount)}</td><td class="r num nw">${x.term} mo</td><td>${queueStatus(x)}</td>
+      <td class="r nw acts">${manual ? `<button class="btn sm icon" data-act="qmove" data-k="loan" data-id="${x.id}" data-dir="-1" ${i ? "" : "disabled"} title="Move up">↑</button><button class="btn sm icon" data-act="qmove" data-k="loan" data-id="${x.id}" data-dir="1" ${i < wait.length - 1 ? "" : "disabled"} title="Move down">↓</button>` : ""}
+        <button class="btn sm" data-act="reqEdit" data-id="${x.id}">Edit</button>
+        <button class="btn sm ${x.nextUp ? "primary" : ""}" data-act="reqRelease" data-id="${x.id}">Release…</button></td></tr>`).join("");
+  return `<div class="tiles four">
+      ${tile("Cash on hand", peso(r.cash), "logged cash: every entry in − out")}
+      ${tile("Waiting", pesoC(cents(r.waitingTotal)), plural(wait.length, "request"))}
+      ${tile("Next up", nxt ? esc(nxt.name) : "–", nxt ? `${peso(nxt.amount)} · asked ${d(nxt.requested)}` : wait.length ? "everyone waiting is on hold" : "nobody is waiting", true)}
+      ${tile("Order", esc(r.modes[r.settings.order_loans]), `<button class="lnk" data-act="relTab" data-tab="rules">Change</button>`, true)}</div>
+    <div class="card"><div class="lhd"><div class="lt"><h2>Waiting</h2><span class="lcount">in release order · ${orderNote(r, "order_loans")}</span></div></div>
+      <p class="ldesc">People on hold keep their place but are skipped. To add a request, use <b>+ New → Loan request</b>.</p>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th class="r">#</th><th>Asked</th><th>Borrower</th><th class="r">Amount</th><th class="r">Term</th><th>Status</th><th></th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="7" class="empty-row">Nobody is waiting for a loan.</td></tr>`}</tbody></table></div></div>
+    ${done.length ? `<details class="card"><summary class="hd"><h2>Released & cancelled</h2><span class="muted small">${plural(done.length, "request")}</span></summary>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Asked</th><th>Borrower</th><th class="r">Amount</th><th>Status</th><th></th></tr></thead><tbody>
+      ${done.map(x => `<tr><td class="nw">${d(x.requested)}</td><td><b>${esc(x.name)}</b>${x.closed_reason ? `<div class="small muted">${esc(x.closed_reason)}</div>` : ""}</td>
+        <td class="r num">${peso(x.amount)}</td><td>${queueStatus(x)}</td>
+        <td class="r">${x.loan_id ? `<button class="btn sm" data-act="openLoan" data-id="${x.loan_id}">Open loan</button>` : ""}</td></tr>`).join("")}</tbody></table></div></details>` : ""}`;
+}
+function relPayout(r) {
+  if (!r.payoutStarted) return `<div class="card"><div class="empty"><div class="big">🎉</div><b>Year-end payout ${r.year}</b>
+      <p class="small muted" style="max-width:520px;margin:8px auto 0">Each member is paid their final amount: savings + profit share + officer incentive − unpaid loans.
+        Starting the list puts every member on it, in the order set under <b>Order & rules</b> (${esc(r.modes[r.settings.order_payout])}).
+        Nothing is paid until you release each one.</p>
+      <div style="margin-top:14px"><button class="btn primary" data-act="payStart">Start the ${r.year} payout list</button></div></div></div>`;
+  const wait = r.payouts.filter(x => x.status === "waiting"), done = r.payouts.filter(x => x.status !== "waiting");
+  const manual = r.settings.order_payout === "manual";
+  const toPay = wait.reduce((t, x) => t + Math.max(cents(x.final), 0), 0);
+  const tile = (k, v, dsc) => `<div class="card tile"><div class="k">${k}</div><div class="v num">${v}</div><div class="d">${dsc}</div></div>`;
+  return `<div class="tiles four">
+      ${tile("Cash on hand", peso(r.cash), "logged cash")}
+      ${tile("Still to pay", pesoC(toPay), plural(wait.length, "member"))}
+      ${tile("Paid out", pesoC(done.reduce((t, x) => t + cents(x.amount), 0)), plural(done.length, "member"))}
+      ${tile("On hold", String(wait.filter(x => x.holds.length).length), "skipped until cleared")}</div>
+    <div class="card"><div class="lhd"><div class="lt"><h2>To pay</h2><span class="lcount">in release order · ${orderNote(r, "order_payout")}</span></div></div>
+      <p class="ldesc">Final amounts are worked out live until the member is paid, then fixed.</p>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th class="r">#</th><th>Member</th><th class="r">Savings</th><th class="r">Share + incentive</th>
+        <th class="r">Loans</th><th class="r">Final</th><th>Status</th><th></th></tr></thead><tbody>
+      ${wait.map((x, i) => { const b = x.breakdown || {}; return `<tr class="${x.nextUp ? "next" : ""}"><td class="r num muted">${x.place}</td><td class="nw"><b>${esc(x.name)}</b></td>
+        <td class="r num">${peso(b.savings || "0")}</td><td class="r num">${pesoC(cents(b.profit_share || "0") + cents(b.incentive || "0"))}</td>
+        <td class="r num">${cents(b.loan_deductions || "0") ? `<span class="neg">${pesoC(-cents(b.loan_deductions))}</span>` : '<span class="muted">–</span>'}</td>
+        <td class="r num"><b>${peso(x.final)}</b></td><td>${queueStatus(x)}</td>
+        <td class="r nw acts">${manual ? `<button class="btn sm icon" data-act="qmove" data-k="payout" data-id="${x.id}" data-dir="-1" ${i ? "" : "disabled"}>↑</button><button class="btn sm icon" data-act="qmove" data-k="payout" data-id="${x.id}" data-dir="1" ${i < wait.length - 1 ? "" : "disabled"}>↓</button>` : ""}
+          <button class="btn sm ${x.nextUp ? "primary" : ""}" data-act="payRelease" data-id="${x.id}">Pay out…</button></td></tr>`; }).join("")
+        || `<tr><td colspan="8" class="empty-row">Everyone has been paid.</td></tr>`}</tbody></table></div></div>
+    ${done.length ? `<details class="card"><summary class="hd"><h2>Paid</h2><span class="muted small">${plural(done.length, "member")}</span></summary>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Paid on</th><th>Member</th><th class="r">Amount</th><th></th></tr></thead><tbody>
+      ${done.map(x => `<tr><td class="nw">${d(x.released)}</td><td><b>${esc(x.name)}</b></td><td class="r num">${peso(x.amount)}</td>
+        <td class="r"><button class="btn sm" data-act="openEntry" data-id="${esc(x.transaction_id)}">Open entry</button></td></tr>`).join("")}</tbody></table></div></details>` : ""}`;
+}
+function relHolds(r) {
+  const on = r.settings;
+  const rules = [["hold_overdue", "an overdue loan"], ["hold_savings", "missing savings"], ["hold_bank", "a payment not in the bank"]].filter(([k]) => on[k] === "1").map(x => x[1]);
+  return `<div class="card"><div class="lhd"><div class="lt"><h2>On hold</h2><span class="lcount">${plural(r.held.length, "person", "people")}</span></div>
+      <button class="btn sm" data-act="holdAdd">Hold someone…</button></div>
+    <p class="ldesc">Held automatically for ${rules.length ? rules.join(", ") : "nothing (all automatic holds are off)"}${rules.length ? "" : ""}, or by an officer with a reason.
+      Automatic holds clear by themselves once the cause is fixed. ${on.hold_bank === "1" && !r.statementsReady ? "<b>The bank check needs the statements</b> (Files page)." : ""}</p>
+    <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Name</th><th>Why</th><th></th></tr></thead><tbody>
+    ${r.held.map(h => `<tr><td class="nw"><b>${esc(h.name)}</b><div class="small muted">${h.kind === "member" ? "Member" : "Non-member"}</div></td>
+      <td>${holdPills(h.holds, true)}</td>
+      <td class="r nw">${h.holds.filter(x => x.holdId).map(x => `<button class="btn sm" data-act="holdLift" data-id="${x.holdId}" data-name="${esc(h.name)}">Lift hold…</button>`).join("")}</td></tr>`).join("")
+      || `<tr><td colspan="3" class="empty-row">Nobody is on hold.</td></tr>`}</tbody></table></div></div>`;
+}
+function relRules(r) {
+  const st = r.settings;
+  const modeSeg = k => `<div class="seg">${Object.entries(r.modes).map(([v, l]) => `<button class="${st[k] === v ? "on" : ""}" data-act="relMode" data-k="${k}" data-v="${v}">${l}</button>`).join("")}</div>`;
+  const tog = (k, l, dsc) => `<label class="rule"><input type="checkbox" data-act="relToggle" data-k="${k}" ${st[k] === "1" ? "checked" : ""}><span><b>${l}</b><span class="small muted">${dsc}</span></span></label>`;
+  const rotIds = new Set(r.rotation.map(x => x.id));
+  return `<div class="two">
+    <div class="card"><div class="hd"><h2>Who goes first</h2></div><div class="bd">
+      <div class="rulerow"><div><b>Loan requests</b><div class="small muted">money going out during the year</div></div>${modeSeg("order_loans")}</div>
+      <div class="rulerow"><div><b>Year-end payout</b><div class="small muted">each member's final amount</div></div>${modeSeg("order_payout")}</div>
+      <ul class="help-list small" style="margin:12px 0 0">
+        <li><b>First come, first served</b>: by the date the request was made (payout: by when they joined).</li>
+        <li><b>Officers set the order</b>: move people up and down on the list with ↑ ↓.</li>
+        <li><b>Fixed rotation</b>: the turn list on the right. Anyone not on it goes after, first come first served.</li></ul></div></div>
+    <div class="card"><div class="hd"><h2>Fixed rotation</h2><span class="muted small">${plural(r.rotation.length, "person", "people")}</span></div><div class="bd">
+      ${r.rotation.length ? `<ol class="rot">${r.rotation.map((x, i) => `<li><span class="num muted">${i + 1}</span><b>${esc(x.name)}</b>
+        <span class="grow"></span><button class="btn sm icon" data-act="rotMove" data-i="${i}" data-dir="-1" ${i ? "" : "disabled"}>↑</button><button class="btn sm icon" data-act="rotMove" data-i="${i}" data-dir="1" ${i < r.rotation.length - 1 ? "" : "disabled"}>↓</button>
+        <button class="btn sm icon" data-act="rotRemove" data-i="${i}" title="Take off the rotation">✕</button></li>`).join("")}</ol>`
+        : '<p class="small muted" style="margin:0 0 10px">No rotation yet. Add people in the order they take their turn.</p>'}
+      <div class="fbar" style="margin-top:10px"><select class="f" id="rot-add" style="max-width:260px"><option value="">Add someone…</option>
+        ${r.members.filter(m => !rotIds.has(m.id)).sort((a, b) => a.name.localeCompare(b.name)).map(m => `<option value="${m.id}">${esc(m.name)}${m.kind === "member" ? "" : " (non-member)"}</option>`).join("")}</select>
+        <button class="btn sm" data-act="rotAdd">Add to the end</button></div></div></div></div>
+    <div class="card"><div class="hd"><h2>Hold back automatically when someone has…</h2></div><div class="bd rules">
+      ${tog("hold_overdue", "An overdue loan", "Any loan of theirs is behind on its monthly payments.")}
+      ${tog("hold_savings", "Missing savings", "A member with a month this year (up to last month) that has no savings credited.")}
+      ${tog("hold_bank", "A payment not in the bank", "A savings or loan payment they made, logged in the last " +
+        `<input class="f num inline" id="bank-days" value="${esc(st.hold_bank_days)}" inputmode="numeric"> days, that isn't on the BPI statements.`)}
+      <p class="small muted" style="margin:10px 0 0">Officers can still release someone on hold, but must say why. That and every change here go in the audit log.</p></div></div>`;
+}
+
+// ------------------------------------------------------------------ release forms
+async function requestForm(x = null) {
+  if (!await needUser()) return;
+  const fd = await call("form_data");
+  modal({
+    title: x ? "Edit loan request" : "Loan request", ok: x ? "Save changes" : "Add to the queue",
+    body: `${x ? `<p class="small muted" style="margin:0 0 4px">${esc(x.name)}</p>` : `<label class="f">Who is asking</label>
+        <select class="f" id="q-member">${personOptions(fd, null).replace("No one in particular", "Choose…")}<option value="new">+ Someone new…</option></select>
+        <div id="q-newrow" class="hidden"><div class="fgrid"><div><label class="f">Name</label><input class="f" id="q-newname" autocomplete="off"></div>
+          <div><label class="f">They are</label><select class="f" id="q-kind"><option value="non-member">a non-member</option><option value="member">a member</option></select></div></div></div>`}
+      <div class="fgrid"><div><label class="f">Amount (₱)</label><input class="f num" id="q-amount" inputmode="decimal" value="${esc(x ? x.amount : "")}" placeholder="0.00" autocomplete="off"></div>
+        <div><label class="f">Term (months)</label><input class="f num" id="q-term" inputmode="numeric" value="${esc(x ? String(x.term) : "")}" placeholder="e.g. 3"></div>
+        <div><label class="f">Asked on</label><input class="f" type="date" id="q-date" value="${esc(x ? x.requested : TODAY())}"></div></div>
+      <label class="f">Note (optional)</label><input class="f" id="q-note" value="${esc(x ? x.note || "" : "")}" autocomplete="off">
+      ${x ? reasonField() + `<div class="mfoot-left"><button class="btn sm danger" data-act="reqCancel" data-id="${x.id}">Cancel this request…</button></div>` : ""}`,
+    onOk: async () => {
+      const v = id => ($("#" + id) || {}).value;
+      if (!x) {
+        const who = v("q-member");
+        await call("request_add", { memberId: who && who !== "new" ? Number(who) : null, newBorrower: who === "new" ? v("q-newname") : "",
+          kind: v("q-kind"), amount: cleanAmt(v("q-amount")), term: v("q-term"), requested: v("q-date"), note: v("q-note") });
+        toast("Added to the loan queue.", "good");
+        await afterChange();
+        if (S.page !== "release") go("release", { relTab: "requests" });
+      } else {
+        const ch = {};
+        if (cents(cleanAmt(v("q-amount"))) !== cents(x.amount)) ch.amount = cleanAmt(v("q-amount"));
+        if (Number(v("q-term")) !== x.term) ch.term = Number(v("q-term"));
+        if (v("q-date") !== x.requested) ch.requested = v("q-date");
+        if (v("q-note") !== (x.note || "")) ch.note = v("q-note");
+        if (!Object.keys(ch).length) { toast("Nothing was changed.", "bad"); return false; }
+        await call("request_edit", x.id, ch, v("f-reason"));
+        toast("Saved. The change is in the audit log.", "good");
+        await afterChange();
+      }
+    },
+  });
+  const sel = $("#q-member");
+  if (sel) sel.addEventListener("change", () => $("#q-newrow").classList.toggle("hidden", sel.value !== "new"));
+}
+function holdBox(x) {
+  return x.holds.length ? `<div class="gap missing" style="margin:0 0 10px"><div class="txt"><b>${esc(x.name)} is on hold</b>${holdPills(x.holds, true)}</div></div>
+    <label class="f">Release anyway? Say why <span class="muted">(required – goes in the audit log)</span></label>
+    <input class="f" id="r-override" placeholder="e.g. approved by all officers at the 15 Dec meeting" autocomplete="off">` : "";
+}
+async function releaseRequestForm(x) {
+  if (!await needUser()) return;
+  const fd = await call("form_data");
+  const p = cents(x.amount), t = x.term, interest = Math.round(p * 0.05 * t);
+  modal({
+    title: `Release ${peso(x.amount)} to ${esc(x.name)}?`, ok: x.holds.length ? "Release anyway" : "Release loan", danger: !!x.holds.length,
+    body: `${holdBox(x)}
+      <div class="calc"><span>${t} month${t === 1 ? "" : "s"} at 5% = interest <b>${pesoC(interest)}</b></span><span>Total <b>${pesoC(p + interest)}</b></span>
+        <span>${t} × <b>${pesoC(Math.round((p + interest) / t))}</b> a month</span></div>
+      <div class="fgrid"><div><label class="f">Released on</label><input class="f" type="date" id="r-date" value="${TODAY()}"></div>
+        <div><label class="f">Transfer charge (₱, optional)</label><input class="f num" id="r-charge" inputmode="decimal" placeholder="0.00"></div></div>
+      <label class="f">Logged by</label><input class="f" id="r-admin" list="r-admins" value="${esc(fd.user)}" autocomplete="off"><datalist id="r-admins">${fd.admins.map(a => `<option value="${esc(a)}">`).join("")}</datalist>
+      <p class="small muted" style="margin:10px 0 0">This creates the loan and records the money going out. Its schedule starts from the release date.</p>`,
+    onOk: async () => {
+      const res = await call("request_release", x.id, { released: $("#r-date").value, charge: cleanAmt($("#r-charge").value) || "0",
+        admin: $("#r-admin").value, override: ($("#r-override") || {}).value || "" });
+      toast("Released. The loan is on the Loans page.", "good");
+      await afterChange();
+      openLoan(res.result);
+    },
+  });
+  $("#modal").classList.add("wide");
+}
+async function payoutForm(x) {
+  if (!await needUser()) return;
+  if (cents(x.final) <= 0) {
+    modal({ title: `Nothing to pay ${esc(x.name)}`, ok: "", cancel: "Close",
+      body: `<p style="margin:0">${esc(x.name)}'s final amount is ${peso(x.final)}: their unpaid loans are more than their savings and share.
+        Collect the difference or settle the loans first.</p>` });
+    return;
+  }
+  const fd = await call("form_data");
+  const b = x.breakdown || {};
+  modal({
+    title: `Pay out ${esc(x.name)}?`, ok: x.holds.length ? "Pay out anyway" : "Pay out", danger: !!x.holds.length,
+    body: `${holdBox(x)}<table class="kv">
+        <tr><td>Savings</td><td class="amt num">${peso(b.savings || "0")}</td></tr>
+        <tr><td>Profit share</td><td class="amt num">${peso(b.profit_share || "0")}</td></tr>
+        ${cents(b.incentive || "0") ? `<tr><td>Officer incentive</td><td class="amt num">${peso(b.incentive)}</td></tr>` : ""}
+        ${cents(b.loan_deductions || "0") ? `<tr class="sub"><td>Unpaid loans</td><td class="amt num">${pesoC(-cents(b.loan_deductions))}</td></tr>` : ""}
+        <tr class="total"><td>Final</td><td class="amt num">${peso(x.final)}</td></tr></table>
+      <div class="fgrid"><div><label class="f">Paid on</label><input class="f" type="date" id="p-date" value="${TODAY()}"></div>
+        <div><label class="f">Amount paid (₱)</label><input class="f num" id="p-amount" inputmode="decimal" value="${esc(x.final)}"></div></div>
+      <label class="f">Logged by</label><input class="f" id="p-admin" list="p-admins" value="${esc(fd.user)}" autocomplete="off"><datalist id="p-admins">${fd.admins.map(a => `<option value="${esc(a)}">`).join("")}</datalist>
+      <label class="f">Note (optional)</label><input class="f" id="p-note" autocomplete="off">`,
+    onOk: async () => {
+      await call("payout_release", x.id, { date: $("#p-date").value, amount: cleanAmt($("#p-amount").value), admin: $("#p-admin").value,
+        note: $("#p-note").value, override: ($("#p-override") || $("#r-override") || {}).value || "" });
+      toast(`Paid out. Recorded as money out.`, "good");
+      await afterChange();
+    },
+  });
+  $("#modal").classList.add("wide");
+}
+async function holdForm() {
+  if (!await needUser()) return;
+  const fd = await call("form_data");
+  modal({
+    title: "Hold someone back", ok: "Put on hold",
+    body: `<label class="f">Who</label><select class="f" id="h-member">${personOptions(fd, null).replace("No one in particular", "Choose…")}</select>
+      ${reasonField("Why?").replace("e.g. typo in the amount, confirmed with the member", "e.g. payment under dispute, waiting for proof of transfer")}
+      <p class="small muted" style="margin:8px 0 0">They stay in the queues but are skipped for every release until the hold is lifted.</p>`,
+    onOk: async () => {
+      if (!$("#h-member").value) { toast("Choose who.", "bad"); return false; }
+      await call("hold_add", Number($("#h-member").value), $("#f-reason").value);
+      toast("On hold.", "good"); await afterChange();
+    },
+  });
+}
 
 // ------------------------------------------------------------------ search
 PAGES.search = async function () {
@@ -1604,6 +1876,7 @@ PAGES.help = async function () {
       <li><b>Coop summary</b>: savings, loan profit, the officer incentive, share per head, cash on hand and each member's payout if the year closed today.</li>
       <li><b>Loans</b>: every loan with its schedule (term in months, paid monthly, 5% interest a month), what's been paid and what's overdue.</li>
       <li><b>Members</b>: each member's savings by month, loans, profit share and entries, and the names their transfers come from.</li>
+      <li><b>Release</b>: who gets a loan or their year-end payout first, and who is held back (overdue loan, missing savings, a payment not in the bank, or an officer's hold).</li>
       <li><b>Entries</b>: every peso in and out, to find, open, correct or void.</li>
       <li><b>Bank matching</b>: every entry lined up with the bank statements, with whatever doesn't match.</li>
       <li><b>Audit log</b>: every change to the records, with who made it, when and why.</li>
@@ -1861,7 +2134,6 @@ const ACTS = {
   matchGroup: el => go("matching", { matchTab: { overview: "overview", review: S.lastReview || "suggestions", done: S.lastDone || "matched" }[el.dataset.g] }),
   goLoans: el => go("loans", { loanTab: el.dataset.tab || "open" }),
   loanTab: el => go("loans", { loanTab: el.dataset.tab }),
-  loanKind: el => go("loans", { loanKind: el.dataset.v }),
   openLoan: el => openLoan(el.dataset.id),
   memTab: el => go("members", { memTab: el.dataset.tab }),
   memberId: el => {
@@ -1983,8 +2255,6 @@ const ACTS = {
   openWb: () => call("open_workbook"),
   // records & audit
   who: () => whoGate(),
-  newEntry: () => newMenu(),
-  newLoan: () => loanForm(),
   openEntry: el => openEntry(el.dataset.id),
   editEntry: () => entryForm({ entry: S.entry }),
   voidEntry: () => voidForm({ what: "entry", detail: `${esc(S.entry.type)} · ${peso(S.entry.amount)} · ${esc(S.entry.member || "")} on ${d(S.entry.date)}${S.entry.type.toLowerCase() === "savings" ? ". The member's savings credit is voided with it." : S.entry.type.toLowerCase() === "loan payments" ? ". The payment is taken off the loan." : "."}`,
@@ -1993,7 +2263,6 @@ const ACTS = {
   voidLoan: () => voidForm({ what: "loan", detail: `${esc(S.loan.borrower)} · ${peso(S.loan.principal)} released ${d(S.loan.released)}. Its release entry is voided with it. A loan with payments can't be voided: void the wrong payments first.`,
     onVoid: async r => { await call("void_loan", S.loan.id, r); closeDrawer(); } }),
   payLoan: el => { closeDrawer(); entryForm({ type: "Loan Payments", loanId: Number(el.dataset.id) }); },
-  addMember: () => memberForm(),
   editMember: () => memberForm(S.mem),
   adjustSav: () => adjustForm(S.mem),
   memSavings: () => entryForm({ type: "Savings", memberId: S.mem.id }),
@@ -2002,7 +2271,45 @@ const ACTS = {
   apage: el => { S.af.offset = Number(el.dataset.o); PAGES.audit().then(() => content().scrollTo(0, 0)); },
   copyFp: async el => { await call("copy_text", `Tugma audit log fingerprint ${el.dataset.fp} (${new Date().toLocaleString()})`); toast("Fingerprint copied."); },
   goAudit: () => go("audit"),
+  // shared toolbar
+  tpop: el => { S.pop = S.pop === el.dataset.v ? null : el.dataset.v; go(S.page); },
+  tset: el => { const o = S[el.dataset.st]; if (el.dataset.v) o[el.dataset.k] = el.dataset.v; else delete o[el.dataset.k]; o.offset = 0; S.pop = null; go(S.page); },
+  tdates: el => { const o = S[el.dataset.st]; o.from = el.dataset.from; o.to = el.dataset.to; o.offset = 0; S.pop = null; go(S.page); },
+  tdatesapply: el => { const o = S[el.dataset.st]; o.from = $("#tp-from").value; o.to = $("#tp-to").value; o.offset = 0; S.pop = null; go(S.page); },
+  // release
+  relTab: el => go("release", { relTab: el.dataset.tab }),
+  qmove: async el => { await call("queue_move", el.dataset.k, Number(el.dataset.id), Number(el.dataset.dir)); go("release"); },
+  reqEdit: el => requestForm(S.rel.loans.find(x => x.id === Number(el.dataset.id))),
+  reqRelease: el => releaseRequestForm(S.rel.loans.find(x => x.id === Number(el.dataset.id))),
+  reqCancel: el => { const x = S.rel.loans.find(y => y.id === Number(el.dataset.id));
+    modal({ title: `Cancel ${esc(x.name)}'s request?`, ok: "Cancel request", cancel: "Keep it", danger: true,
+      body: `<p style="margin:0 0 6px">${peso(x.amount)} for ${x.term} month${x.term === 1 ? "" : "s"}, asked ${d(x.requested)}. It leaves the queue but stays in the history.</p>${reasonField("Why?")}`,
+      onOk: async () => { await call("request_cancel", x.id, $("#f-reason").value); toast("Cancelled.", "good"); await afterChange(); } }); },
+  payStart: async () => { if (!await needUser()) return; const r = await call("payouts_start", S.rel.year); toast(`${plural(r.result, "member")} added to the payout list.`, "good"); afterChange(); },
+  payRelease: el => payoutForm(S.rel.payouts.find(x => x.id === Number(el.dataset.id))),
+  holdAdd: () => holdForm(),
+  holdMember: async () => { if (!await needUser()) return;
+    modal({ title: `Hold ${esc(S.mem.name)} back?`, ok: "Put on hold",
+      body: `<p class="small muted" style="margin:0 0 4px">They stay in the release queues but are skipped until the hold is lifted.</p>${reasonField("Why?")}`,
+      onOk: async () => { await call("hold_add", S.mem.id, $("#f-reason").value); toast("On hold.", "good"); await afterChange(); } }); },
+  holdLift: async el => { if (!await needUser()) return;
+    modal({ title: `Lift ${esc(el.dataset.name)}'s hold?`, ok: "Lift hold", body: reasonField("Why can they be released now?"),
+      onOk: async () => { await call("hold_lift", Number(el.dataset.id), $("#f-reason").value); toast("Hold lifted.", "good"); await afterChange(); } }); },
+  relMode: async el => { if (!await needUser()) return; await call("release_setting", el.dataset.k, el.dataset.v, ""); toast("Order changed. It's in the audit log.", "good"); go("release"); },
+  relToggle: async el => { if (!await needUser()) { el.checked = !el.checked; return; } await call("release_setting", el.dataset.k, el.checked ? "1" : "0", ""); go("release"); },
+  rotAdd: async () => { const v = $("#rot-add").value; if (!v) return; if (!await needUser()) return;
+    await call("rotation_set", [...S.rel.rotation.map(x => x.id), Number(v)], ""); go("release"); },
+  rotMove: async el => { if (!await needUser()) return; const ids = S.rel.rotation.map(x => x.id), i = Number(el.dataset.i), j = i + Number(el.dataset.dir);
+    [ids[i], ids[j]] = [ids[j], ids[i]]; await call("rotation_set", ids, ""); go("release"); },
+  rotRemove: async el => { if (!await needUser()) return; const ids = S.rel.rotation.map(x => x.id); ids.splice(Number(el.dataset.i), 1);
+    await call("rotation_set", ids, ""); go("release"); },
 };
+document.addEventListener("change", async e => {
+  if (e.target.id !== "bank-days") return;
+  if (!await needUser()) return;
+  try { await call("release_setting", "hold_bank_days", e.target.value.trim(), ""); toast("Saved.", "good"); } catch (err) { /* shown */ }
+  go("release");
+});
 document.addEventListener("click", e => {
   const el = e.target.closest("[data-act]");
   if (!el || !el.dataset.act || !ACTS[el.dataset.act]) return;

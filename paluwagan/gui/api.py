@@ -22,6 +22,7 @@ from ..coop import coop_summary, loan_views, member_statement
 from ..crosscheck import same_person
 from ..ledger import LedgerEntry
 from ..records import ENTRY_TYPES, RecordError, Records, pin_ok
+from .. import release as rel
 from .. import desktop
 from ..desktop import copy_text, open_path
 from ..recon import (BANK_ONLY_KINDS, MERCHANT_PERSONAL, Match, fund_position, gap_breakdown, holder_summary,
@@ -913,9 +914,10 @@ class Api:
         db = self._ws.db()
         try:
             chk = audit.verify(db.con)
+            waiting = db.con.execute("SELECT COUNT(*) FROM loan_requests WHERE status = 'waiting'").fetchone()[0]
         finally:
             db.close()
-        return self._out({**cs, "import": info, "bank": bank, "user": self._user,
+        return self._out({**cs, "import": info, "bank": bank, "user": self._user, "requestsWaiting": waiting,
                           "audit": {"ok": chk["ok"], "entries": chk["entries"], "fingerprint": chk["fingerprint"]},
                           "overdue": [self._loan_row(v) for v in overdue],
                           "dueSoon": [self._loan_row(v) for v in soon]})
@@ -1190,6 +1192,111 @@ class Api:
     def adjust_savings(self, member_id: int, year: int, month: int, amount: str, reason: str) -> dict:
         return self._change(lambda rec, db: rec.adjust_savings(member_id, year, month, amount, reason))
 
+    # ------------------------------------------------------------------ release queues
+    def _holds(self, db) -> dict:
+        r = self._ready_quiet()
+        return rel.holds_by_member(db, bank_word=self._bank_word if r is not None else None)
+
+    def _qitem(self, x) -> dict:
+        d = {"id": x.id, "memberId": x.member_id, "name": x.name, "kind": x.kind, "status": x.status,
+             "place": x.place, "nextUp": x.next_up,
+             "holds": [{"kind": h.kind, "label": rel.HOLD_KINDS[h.kind], "text": h.text, "holdId": h.hold_id} for h in x.holds]}
+        return d | {k: x.row.get(k) for k in ("amount", "term", "requested", "note", "loan_id", "closed_reason",
+                                               "released", "transaction_id", "final", "breakdown", "year") if k in x.row}
+
+    @_safe
+    def release_page(self) -> dict:
+        if not self._ws.has_db():
+            return {"noDb": True}
+        db = self._ws.db()
+        try:
+            holds = self._holds(db)
+            st = rel.settings(db)
+            year = int(db.meta("coop_year", date.today().year))
+            loans_q = rel.loan_queue(db, holds)
+            pay_q = rel.payout_queue(db, year, holds)
+            cs = coop_summary(db)
+            names = {m.id: m for m in db.members()}
+            rot = [r[0] for r in db.con.execute("SELECT member_id FROM rotation ORDER BY position")]
+            manual = [dict(r) for r in db.con.execute("SELECT * FROM holds WHERE lifted = '' ORDER BY since")]
+        finally:
+            db.close()
+        held = [{"memberId": mid, "name": names[mid].name if mid in names else "?", "kind": names[mid].kind if mid in names else "",
+                 "holds": [{"kind": h.kind, "label": rel.HOLD_KINDS[h.kind], "text": h.text, "holdId": h.hold_id} for h in hs]}
+                for mid, hs in sorted(holds.items(), key=lambda kv: names[kv[0]].name.lower() if kv[0] in names else "")]
+        waiting = [x for x in loans_q if x.status == "waiting"]
+        return self._out({
+            "user": self._user, "year": year, "settings": st, "modes": rel.ORDER_MODES, "holdKinds": rel.HOLD_KINDS,
+            "cash": cs["actual_coh"], "waitingTotal": sum((Decimal(x.row["amount"]) for x in waiting), ZERO),
+            "loans": [self._qitem(x) for x in loans_q], "payouts": [self._qitem(x) for x in pay_q],
+            "payoutStarted": bool(pay_q), "held": held, "manualHolds": len(manual),
+            "rotation": [{"id": i, "name": names[i].name, "kind": names[i].kind} for i in rot if i in names],
+            "members": [{"id": m.id, "name": m.name, "kind": m.kind} for m in names.values()],
+            "statementsReady": self._r is not None,
+        })
+
+    def _held_texts(self, db, member_id) -> list[str]:
+        return [h.text for h in self._holds(db).get(int(member_id), [])]
+
+    @_safe
+    def request_add(self, d: dict) -> dict:
+        return self._change(lambda rec, db: rec.add_request(
+            d.get("amount"), d.get("term"), d.get("requested"), d.get("memberId") or None, d.get("newBorrower", ""),
+            d.get("kind", "non-member"), d.get("note", "")))
+
+    @_safe
+    def request_edit(self, req_id: int, changes: dict, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.edit_request(req_id, changes, reason))
+
+    @_safe
+    def request_cancel(self, req_id: int, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.cancel_request(req_id, reason))
+
+    @_safe
+    def request_release(self, req_id: int, d: dict) -> dict:
+        def go(rec, db):
+            r = db.con.execute("SELECT member_id FROM loan_requests WHERE id = ?", (int(req_id),)).fetchone()
+            if r is None:
+                raise RecordError("That request doesn't exist.")
+            return rec.release_request(req_id, d.get("released"), d.get("charge") or "0",
+                                       d.get("rate") or db.meta("interest_rate", "0.05"), d.get("admin", ""),
+                                       d.get("note", ""), self._held_texts(db, r[0]), d.get("override", ""))
+        return self._change(go)
+
+    @_safe
+    def queue_move(self, kind: str, item_id: int, direction: int) -> dict:
+        return self._change(lambda rec, db: rec.move(kind, item_id, int(direction)))
+
+    @_safe
+    def payouts_start(self, year: int) -> dict:
+        return self._change(lambda rec, db: rec.start_payouts(int(year)))
+
+    @_safe
+    def payout_release(self, payout_id: int, d: dict) -> dict:
+        def go(rec, db):
+            r = db.con.execute("SELECT member_id FROM payouts WHERE id = ?", (int(payout_id),)).fetchone()
+            if r is None:
+                raise RecordError("That payout doesn't exist.")
+            return rec.release_payout(payout_id, d.get("date"), d.get("amount"), d.get("admin", ""), d.get("note", ""),
+                                      self._held_texts(db, r[0]), d.get("override", ""))
+        return self._change(go)
+
+    @_safe
+    def hold_add(self, member_id: int, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.add_hold(member_id, reason))
+
+    @_safe
+    def hold_lift(self, hold_id: int, reason: str) -> dict:
+        return self._change(lambda rec, db: rec.lift_hold(hold_id, reason))
+
+    @_safe
+    def release_setting(self, key: str, value: str, reason: str = "") -> dict:
+        return self._change(lambda rec, db: rec.set_setting(key, value, reason))
+
+    @_safe
+    def rotation_set(self, member_ids: list, reason: str = "") -> dict:
+        return self._change(lambda rec, db: rec.set_rotation(member_ids, reason))
+
     # ------------------------------------------------------------------ entries & audit log
     def _entry_row(self, t, loans: dict) -> dict:
         amt_in, amt_out = Decimal(t["amount_in"]), Decimal(t["amount_out"])
@@ -1263,7 +1370,8 @@ class Api:
               "release_txn": "release entry", "transaction_id": "entry", "loan_id": "loan", "pin": "PIN",
               "source": "", "source_row": "", "seq": "payment no."}
     _WHAT = {"transactions": "entry", "loans": "loan", "loan_payments": "loan payment", "savings_credits": "savings credit",
-            "members": "member", "users": "person", "records": "all records"}
+            "members": "member", "users": "person", "records": "all records", "loan_requests": "loan request",
+            "payouts": "payout", "holds": "hold", "rotation": "rotation", "settings": "setting"}
 
     def _diff(self, e) -> list[dict]:
         before = json.loads(e["before"]) if e["before"] else None

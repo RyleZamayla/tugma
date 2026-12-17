@@ -1,0 +1,426 @@
+"""Every change to the coop records goes through here, and each is written to the audit log
+in the same database transaction (so a change without its log entry can't happen).
+
+Rules:
+- Money is Decimal with at most 2 decimals, and more than zero (savings adjustments may be negative).
+- Edits and voids need a reason. Nothing is deleted: voiding keeps the row, marked with the reason.
+- Linked records move together: a savings deposit is an entry plus that member's credit for
+  the month; a loan payment is an entry plus a payment on the loan; a new loan can create its
+  release entry. Editing or voiding the entry updates or voids the linked record too.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import os
+from datetime import date
+from decimal import Decimal, InvalidOperation
+
+from . import audit
+from .db import CoopDB, money
+
+# entry types offered for new entries -> direction
+ENTRY_TYPES = {"Savings": "in", "Loan Payments": "in", "Other money in": "in",
+               "Loans": "out", "transfer charges": "out", "Other money out": "out"}
+ZERO = Decimal("0")
+
+
+class RecordError(ValueError):
+    """A change that isn't allowed, with a message for the person making it."""
+
+
+def amount(v, allow_negative: bool = False) -> Decimal:
+    try:
+        d = Decimal(str(v).replace(",", "").replace("₱", "").strip())
+    except (InvalidOperation, ValueError):
+        raise RecordError(f"'{v}' isn't an amount.") from None
+    if d != d.quantize(Decimal("0.01")):
+        raise RecordError("Amounts can have at most 2 decimals (centavos).")
+    if d == 0 or (d < 0 and not allow_negative):
+        raise RecordError("The amount must be more than zero.")
+    if abs(d) >= Decimal("100000000"):
+        raise RecordError("That amount is too large – check it.")
+    return d.quantize(Decimal("0.01"))
+
+
+def day(v) -> date:
+    try:
+        return v if isinstance(v, date) else date.fromisoformat(str(v))
+    except ValueError:
+        raise RecordError(f"'{v}' isn't a date.") from None
+
+
+def need_reason(reason: str) -> str:
+    r = (reason or "").strip()
+    if len(r) < 3:
+        raise RecordError("Say why (a few words) – it goes in the audit log.")
+    return r
+
+
+def hash_pin(pin: str) -> str:
+    salt = os.urandom(16).hex()
+    h = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"pbkdf2${salt}${h}"
+
+
+def pin_ok(stored: str, pin: str) -> bool:
+    if not stored:
+        return True
+    _, salt, h = stored.split("$")
+    return hmac.compare_digest(h, hashlib.pbkdf2_hmac("sha256", (pin or "").encode(), bytes.fromhex(salt), 200_000).hex())
+
+
+class Records:
+    def __init__(self, db: CoopDB, user: str):
+        if not (user or "").strip():
+            raise RecordError("Choose who you are first.")
+        self.db, self.con, self.user = db, db.con, user.strip()
+
+    # ---------------------------------------------------------------- helpers
+    def _row(self, table, rid):
+        r = audit.row_dict(self.con, table, rid)
+        if r is None:
+            raise RecordError(f"That {table[:-1].replace('_', ' ')} doesn't exist.")
+        return r
+
+    def _log(self, action, table, rid, reason="", before=None):
+        audit.append(self.con, self.user, action, table, rid, reason, before, audit.row_dict(self.con, table, rid))
+
+    def _update(self, table, rid, changes: dict, reason: str, action: str = "edit") -> dict:
+        before = self._row(table, rid)
+        changes = {k: v for k, v in changes.items() if before.get(k) != v}
+        if changes:
+            sets = ", ".join(f"{k} = ?" for k in changes)
+            self.con.execute(f"UPDATE {table} SET {sets} WHERE {audit.TRACKED[table]} = ?",  # noqa: S608 – fixed names
+                             (*changes.values(), rid))
+            self._log(action, table, rid, reason, before)
+        return changes
+
+    def _member(self, member_id) -> dict:
+        return self._row("members", int(member_id))
+
+    def _next_txn_id(self) -> str:
+        n = self.con.execute("SELECT MAX(CAST(SUBSTR(id, 2) AS INTEGER)) FROM transactions WHERE id LIKE 'T%'").fetchone()[0]
+        return f"T{(n or 0) + 1}"
+
+    def _coop_year(self) -> int:
+        return int(self.db.meta("coop_year", date.today().year))
+
+    def _insert_txn(self, type_: str, when: date, amt: Decimal, member: dict | None, admin: str, note: str,
+                    loan_id=None) -> str:
+        tid = self._next_txn_id()
+        inn = ENTRY_TYPES.get(type_, "in") == "in"
+        self.con.execute(
+            "INSERT INTO transactions(id, date, date_raw, type, member, member_id, admin, amount_in, amount_out, note,"
+            " loan_id, source) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'app')",
+            (tid, when.isoformat(), when.isoformat(), type_, member["name"] if member else "",
+             member["id"] if member else None, (admin or self.user).strip(), money(amt) if inn else "0.00",
+             "0.00" if inn else money(amt), (note or "").strip(), loan_id))
+        self._log("add", "transactions", tid)
+        return tid
+
+    # ---------------------------------------------------------------- entries
+    def add_entry(self, type_: str, when, amt, member_id=None, admin: str = "", note: str = "",
+                  loan_id=None, month: int | None = None, year: int | None = None) -> str:
+        """Record money in or out. Savings also credit the member's month; Loan Payments go on the loan."""
+        if type_ not in ENTRY_TYPES:
+            raise RecordError(f"Unknown entry type '{type_}'.")
+        if type_ == "Loans":
+            raise RecordError("Record a loan release with New loan, so the loan is created too.")
+        when, amt = day(when), amount(amt)
+        with self.con:
+            if type_ == "Savings":
+                if not member_id:
+                    raise RecordError("Choose the member the savings are for.")
+                m = self._member(member_id)
+                if m["kind"] != "member":
+                    raise RecordError(f"{m['name']} isn't a member, so can't have savings.")
+                month = when.month if month in (None, "") else int(month)
+                year = self._coop_year() if year in (None, "") else int(year)
+                if not 0 <= month <= 12:
+                    raise RecordError("The month must be 1–12 (or 0 for the initial deposit).")
+                tid = self._insert_txn(type_, when, amt, m, admin, note)
+                cur = self.con.execute("INSERT INTO savings_credits(member_id, year, month, amount, transaction_id, source)"
+                                       " VALUES(?,?,?,?,?, 'app')", (m["id"], year, month, money(amt), tid))
+                self._log("add", "savings_credits", cur.lastrowid)
+                return tid
+            if type_ == "Loan Payments":
+                if not loan_id:
+                    raise RecordError("Choose the loan this payment is for.")
+                ln = self._row("loans", int(loan_id))
+                if ln["voided"]:
+                    raise RecordError("That loan was voided.")
+                m = self._member(ln["member_id"]) if ln["member_id"] else None
+                tid = self._insert_txn(type_, when, amt, m, admin, note, ln["id"])
+                seq = self.con.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM loan_payments WHERE loan_id = ?",
+                                       (ln["id"],)).fetchone()[0]
+                cur = self.con.execute("INSERT INTO loan_payments(loan_id, seq, amount, date, transaction_id, source)"
+                                       " VALUES(?,?,?,?,?, 'app')", (ln["id"], seq, money(amt), when.isoformat(), tid))
+                self._log("add", "loan_payments", cur.lastrowid)
+                return tid
+            m = self._member(member_id) if member_id else None
+            return self._insert_txn(type_, when, amt, m, admin, note)
+
+    def _links(self, tid: str):
+        credit = self.con.execute("SELECT id FROM savings_credits WHERE transaction_id = ? AND voided = ''", (tid,)).fetchone()
+        pay = self.con.execute("SELECT id FROM loan_payments WHERE transaction_id = ? AND voided = ''", (tid,)).fetchone()
+        return (credit[0] if credit else None), (pay[0] if pay else None)
+
+    def edit_entry(self, tid: str, changes: dict, reason: str) -> dict:
+        """changes: any of date, amount, member_id, admin, note, month, year (month/year: savings only)."""
+        reason = need_reason(reason)
+        with self.con:
+            t = self._row("transactions", tid)
+            if t["voided"]:
+                raise RecordError("This entry was voided, so it can't be edited. Record a new one instead.")
+            inn = Decimal(t["amount_in"]) > 0
+            new: dict = {}
+            if "date" in changes:
+                new["date"] = day(changes["date"]).isoformat()
+                new["date_raw"] = new["date"]
+            if "amount" in changes:
+                new["amount_in" if inn else "amount_out"] = money(amount(changes["amount"]))
+            if "member_id" in changes:
+                if changes["member_id"] in (None, ""):
+                    if t["type"].lower() == "savings":
+                        raise RecordError("Savings must belong to a member.")
+                    new.update(member_id=None)
+                else:
+                    m = self._member(changes["member_id"])
+                    new.update(member_id=m["id"], member=m["name"])
+            for k in ("admin", "note"):
+                if k in changes:
+                    new[k] = (changes[k] or "").strip()
+            credit, pay = self._links(tid)
+            if pay and "member_id" in new:
+                raise RecordError("A loan payment's member is the borrower. Void it and record it on the right loan.")
+            done = self._update("transactions", tid, new, reason)
+            if credit:
+                c = self._row("savings_credits", credit)
+                cc = {"amount": done.get("amount_in", c["amount"])}
+                if "member_id" in done:
+                    if self._member(done["member_id"])["kind"] != "member":
+                        raise RecordError("Savings can only be credited to a member.")
+                    cc["member_id"] = done["member_id"]
+                if changes.get("month") not in (None, ""):
+                    cc["month"] = int(changes["month"])
+                if changes.get("year") not in (None, ""):
+                    cc["year"] = int(changes["year"])
+                done.update({f"credit_{k}": v for k, v in self._update("savings_credits", credit, cc, reason).items()})
+            if pay:
+                pc = {}
+                if "date" in done:
+                    pc["date"] = done["date"]
+                if "amount_in" in done:
+                    pc["amount"] = done["amount_in"]
+                self._update("loan_payments", pay, pc, reason)
+            if not done:
+                raise RecordError("Nothing was changed.")
+            return done
+
+    def void_entry(self, tid: str, reason: str) -> None:
+        reason = need_reason(reason)
+        with self.con:
+            t = self._row("transactions", tid)
+            if t["voided"]:
+                raise RecordError("This entry is already voided.")
+            credit, pay = self._links(tid)
+            self._update("transactions", tid, {"voided": reason}, reason, "void")
+            if credit:
+                self._update("savings_credits", credit, {"voided": reason}, reason, "void")
+            if pay:
+                self._update("loan_payments", pay, {"voided": reason}, reason, "void")
+
+    # ---------------------------------------------------------------- loans
+    def add_loan(self, released, principal, term, member_id=None, new_borrower: str = "", kind: str = "non-member",
+                 charge="0", rate="0.05", release_entry: bool = True, admin: str = "", note: str = "") -> int:
+        released, principal = day(released), amount(principal)
+        charge = amount(charge) if str(charge or "0").strip() not in ("", "0", "0.00") else ZERO
+        try:
+            term, rate = int(term), Decimal(str(rate))
+        except (ValueError, InvalidOperation):
+            raise RecordError("The term must be a whole number of months.") from None
+        if not 1 <= term <= 60:
+            raise RecordError("The term must be 1 to 60 months.")
+        if not ZERO <= rate <= Decimal("0.5"):
+            raise RecordError("The interest rate looks wrong (5% a month is 0.05).")
+        with self.con:
+            if member_id:
+                m = self._member(member_id)
+            elif new_borrower.strip():
+                m = self._member(self._add_member(new_borrower, kind, ZERO, False, "added with a loan"))
+            else:
+                raise RecordError("Choose the borrower, or type a new borrower's name.")
+            total = principal + (principal * rate * term).quantize(Decimal("0.01")) + charge
+            membership = "Member" if m["kind"] == "member" else "Non-Member"
+            cur = self.con.execute(
+                "INSERT INTO loans(borrower, member_id, membership, released, principal, term, rate, charge, total, note, source)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?, 'app')",
+                (m["name"], m["id"], membership, released.isoformat(), money(principal), term, str(rate), money(charge),
+                 money(total), (note or "").strip()))
+            lid = cur.lastrowid
+            self._log("add", "loans", lid)
+            if release_entry:
+                tid = self._insert_txn("Loans", released, principal, m, admin, note or "loan release", lid)
+                self._update("loans", lid, {"release_txn": tid}, "release entry recorded with the loan", "link")
+            return lid
+
+    def edit_loan(self, loan_id, changes: dict, reason: str) -> dict:
+        """changes: any of released, principal, term, charge, rate, member_id, note. Total is worked out again."""
+        reason = need_reason(reason)
+        with self.con:
+            ln = self._row("loans", int(loan_id))
+            if ln["voided"]:
+                raise RecordError("This loan was voided.")
+            new: dict = {}
+            if "released" in changes:
+                new["released"] = day(changes["released"]).isoformat()
+            if "principal" in changes:
+                new["principal"] = money(amount(changes["principal"]))
+            if "term" in changes:
+                t = int(changes["term"])
+                if not 1 <= t <= 60:
+                    raise RecordError("The term must be 1 to 60 months.")
+                new["term"] = t
+            if "charge" in changes:
+                c = str(changes["charge"] or "0").strip()
+                new["charge"] = money(amount(c)) if c not in ("0", "0.00", "") else "0.00"
+            if "rate" in changes:
+                new["rate"] = str(Decimal(str(changes["rate"])))
+            if changes.get("member_id"):
+                m = self._member(changes["member_id"])
+                new.update(member_id=m["id"], borrower=m["name"],
+                           membership="Member" if m["kind"] == "member" else "Non-Member")
+            if "note" in changes:
+                new["note"] = (changes["note"] or "").strip()
+            if {"principal", "term", "charge", "rate"} & new.keys():
+                p, t = Decimal(new.get("principal", ln["principal"])), int(new.get("term", ln["term"]))
+                r, c = Decimal(new.get("rate", ln["rate"])), Decimal(new.get("charge", ln["charge"]))
+                new["total"] = money(p + (p * r * t).quantize(Decimal("0.01")) + c)
+            done = self._update("loans", ln["id"], new, reason)
+            if not done:
+                raise RecordError("Nothing was changed.")
+            return done
+
+    def void_loan(self, loan_id, reason: str) -> None:
+        reason = need_reason(reason)
+        with self.con:
+            ln = self._row("loans", int(loan_id))
+            if ln["voided"]:
+                raise RecordError("This loan is already voided.")
+            n = self.con.execute("SELECT COUNT(*) FROM loan_payments WHERE loan_id = ? AND voided = ''", (ln["id"],)).fetchone()[0]
+            if n:
+                raise RecordError(f"This loan has {n} payment(s). Void those entries first if they were wrong.")
+            self._update("loans", ln["id"], {"voided": reason}, reason, "void")
+            if ln["release_txn"]:
+                t = self._row("transactions", ln["release_txn"])
+                if not t["voided"]:
+                    self._update("transactions", t["id"], {"voided": reason}, reason, "void")
+
+    # ---------------------------------------------------------------- members & savings
+    def _add_member(self, name, kind, shares, officer, note) -> int:
+        name = " ".join((name or "").split())
+        if not name:
+            raise RecordError("Type a name.")
+        if kind not in ("member", "non-member"):
+            raise RecordError("Choose member or non-member.")
+        if self.con.execute("SELECT 1 FROM members WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
+            raise RecordError(f"There's already someone called {name}.")
+        cur = self.con.execute("INSERT INTO members(name, kind, shares, officer, note, source) VALUES(?,?,?,?,?, 'app')",
+                               (name, kind, money(shares or 0), int(bool(officer)), (note or "").strip()))
+        self._log("add", "members", cur.lastrowid)
+        return cur.lastrowid
+
+    def add_member(self, name, kind="member", shares="0", officer=False, note="") -> int:
+        sh = Decimal(str(shares or 0))
+        if sh < 0:
+            raise RecordError("Shares can't be negative.")
+        with self.con:
+            return self._add_member(name, kind, sh, officer, note)
+
+    def edit_member(self, member_id, changes: dict, reason: str) -> dict:
+        """changes: any of name, kind, shares, officer, note. A new name is copied onto their entries and loans."""
+        reason = need_reason(reason)
+        with self.con:
+            m = self._member(member_id)
+            new: dict = {}
+            if "name" in changes:
+                n = " ".join((changes["name"] or "").split())
+                if not n:
+                    raise RecordError("Type a name.")
+                if n.lower() != m["name"].lower() and self.con.execute(
+                        "SELECT 1 FROM members WHERE name = ? COLLATE NOCASE", (n,)).fetchone():
+                    raise RecordError(f"There's already someone called {n}.")
+                new["name"] = n
+            if "kind" in changes:
+                if changes["kind"] not in ("member", "non-member"):
+                    raise RecordError("Choose member or non-member.")
+                new["kind"] = changes["kind"]
+            if "shares" in changes:
+                sh = Decimal(str(changes["shares"] or 0))
+                if sh < 0:
+                    raise RecordError("Shares can't be negative.")
+                new["shares"] = money(sh)
+            if "officer" in changes:
+                new["officer"] = int(bool(changes["officer"]))
+            if "note" in changes:
+                new["note"] = (changes["note"] or "").strip()
+            done = self._update("members", m["id"], new, reason)
+            if not done:
+                raise RecordError("Nothing was changed.")
+            if "name" in done:     # keep the name on their entries and loans in step
+                for (tid,) in self.con.execute("SELECT id FROM transactions WHERE member_id = ?", (m["id"],)).fetchall():
+                    self._update("transactions", tid, {"member": done["name"]}, f"member renamed: {reason}")
+                for (lid,) in self.con.execute("SELECT id FROM loans WHERE member_id = ?", (m["id"],)).fetchall():
+                    self._update("loans", lid, {"borrower": done["name"]}, f"member renamed: {reason}")
+            return done
+
+    def adjust_savings(self, member_id, year: int, month: int, amt, reason: str) -> int:
+        """Correct a member's credited savings for a month without an entry (e.g. a mistake on the old sheet)."""
+        reason = need_reason(reason)
+        a = amount(amt, allow_negative=True)
+        if not 0 <= int(month) <= 12:
+            raise RecordError("The month must be 1–12 (or 0 for initial).")
+        with self.con:
+            m = self._member(member_id)
+            if m["kind"] != "member":
+                raise RecordError(f"{m['name']} isn't a member.")
+            cur = self.con.execute("INSERT INTO savings_credits(member_id, year, month, amount, source, note)"
+                                   " VALUES(?,?,?,?, 'adjust', ?)", (m["id"], int(year), int(month), money(a), reason))
+            audit.append(self.con, self.user, "adjust", "savings_credits", cur.lastrowid, reason, None,
+                         audit.row_dict(self.con, "savings_credits", cur.lastrowid))
+            return cur.lastrowid
+
+    # ---------------------------------------------------------------- people using the app
+    def add_user(self, name: str, role: str = "officer", pin: str = "") -> int:
+        name = " ".join((name or "").split())
+        if not name:
+            raise RecordError("Type a name.")
+        if pin and (not pin.isdigit() or len(pin) != 4):
+            raise RecordError("A PIN is 4 digits.")
+        with self.con:
+            if self.con.execute("SELECT 1 FROM users WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
+                raise RecordError(f"{name} is already on the list.")
+            cur = self.con.execute("INSERT INTO users(name, role, pin) VALUES(?,?,?)",
+                                   (name, role if role in ("admin", "officer") else "officer", hash_pin(pin) if pin else ""))
+            self._log("add", "users", cur.lastrowid)
+            return cur.lastrowid
+
+    def set_pin(self, user_id: int, old: str, new: str) -> None:
+        with self.con:
+            u = self._row("users", int(user_id))
+            if u["name"] != self.user:
+                raise RecordError("Only that person can change their own PIN.")
+            if not pin_ok(u["pin"], old):
+                raise RecordError("The current PIN is wrong.")
+            if new and (not new.isdigit() or len(new) != 4):
+                raise RecordError("A PIN is 4 digits.")
+            self._update("users", u["id"], {"pin": hash_pin(new) if new else ""},
+                         "PIN changed" if new else "PIN removed", "pin")
+
+    def clear_pin(self, user_id: int, reason: str) -> None:
+        """Someone else clears a forgotten PIN (logged)."""
+        reason = need_reason(reason)
+        with self.con:
+            u = self._row("users", int(user_id))
+            self._update("users", u["id"], {"pin": ""}, reason, "pin cleared")

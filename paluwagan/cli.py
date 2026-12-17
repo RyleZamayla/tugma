@@ -183,6 +183,36 @@ def cmd_audit(a) -> int:
     return 2
 
 
+def cmd_admin(a) -> int:
+    """Set up the System Administrator, or give them a new password if it's forgotten. The password is typed
+    at a prompt (or piped in), never as an argument, so it isn't saved in the shell history; only its hash is stored."""
+    import getpass
+    from .records import ROLES, RecordError, Records
+    ws = _ws(a)
+    if not ws.has_db():
+        print("No coop records yet. Run 'paluwagan import' first.")
+        return 1
+    name = (a.name or "").strip() or input("Name of the System Administrator: ").strip()
+    if sys.stdin.isatty():
+        pw = getpass.getpass("Password (8+ characters): ")
+        if getpass.getpass("Type it again: ") != pw:
+            print("The two passwords don't match. Nothing was changed.")
+            return 1
+    else:
+        pw = sys.stdin.readline().rstrip("\r\n")
+    db = ws.db()
+    try:
+        uid = Records(db, "command line").setup_sysadmin(name, pw)
+        u = db.con.execute("SELECT name FROM users WHERE id = ?", (uid,)).fetchone()
+    except RecordError as e:
+        print(e)
+        return 1
+    finally:
+        db.close()
+    print(f"{u[0]} is now the {ROLES['sysadmin']}. It's in the audit log. Sign in to Tugma with that name and password.")
+    return 0
+
+
 def cmd_coop(a) -> int:
     from .coop import coop_summary, loan_views
     ws = _ws(a)
@@ -223,7 +253,7 @@ def main(argv=None) -> int:
     if sys.stdout is None or sys.stderr is None:      # windowed (.exe / pythonw): no console
         _log_to((app_home() if is_packaged() else Path.cwd()) / "paluwagan.log")
     cmd = "window"
-    if argv and argv[0] in ("check", "coop", "import", "export", "audit", "window"):
+    if argv and argv[0] in ("check", "coop", "import", "export", "audit", "admin", "window"):
         cmd = argv.pop(0)
     ap = argparse.ArgumentParser(prog="paluwagan", description="Tugma: the coop's records, checked against BPI statements.")
     ap.add_argument("folder", nargs="?", default=None,
@@ -233,6 +263,7 @@ def main(argv=None) -> int:
     ap.add_argument("--sheet", default="Trans", help="ledger sheet name (default: Trans)")
     ap.add_argument("-o", "--output", help="export: output .xlsx path")
     ap.add_argument("--yes", action="store_true", help="import: don't ask before importing")
+    ap.add_argument("--name", help="admin: the System Administrator's name (asked if left out)")
     ap.add_argument("--debug", action="store_true", help="window: allow the web inspector")
     a = ap.parse_args(argv)
     if a.folder is None:
@@ -250,6 +281,8 @@ def main(argv=None) -> int:
         return cmd_import(a)
     if cmd == "audit":
         return cmd_audit(a)
+    if cmd == "admin":
+        return cmd_admin(a)
     from .gui.window import run_window
     run_window(_ws(a), debug=a.debug)
     return 0

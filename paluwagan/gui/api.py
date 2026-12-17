@@ -21,7 +21,7 @@ from ..evidence import Explainer
 from ..coop import coop_summary, loan_views, member_statement
 from ..crosscheck import same_person
 from ..ledger import LedgerEntry
-from ..records import ENTRY_TYPES, RecordError, Records, pin_ok
+from ..records import ADMIN_ONLY, ENTRY_TYPES, ROLES, RecordError, Records, has_sysadmin, may_admin, pin_ok
 from .. import release as rel
 from .. import sync
 from .. import desktop
@@ -374,6 +374,8 @@ class Api:
 
     @_safe
     def start_over(self, clear_files: bool) -> dict:
+        if (no := self._admin_gate("start over")):
+            return no
         d = self._ws.start_over(bool(clear_files))
         self._r = None
         where = f"backups/{d.name}" if d else ""
@@ -381,6 +383,8 @@ class Api:
 
     @_safe
     def restore_backup(self, name: str) -> dict:
+        if (no := self._admin_gate("restore a backup")):
+            return no
         self._ws.restore_backup(name)
         self._r = None
         return {"ok": True}
@@ -897,6 +901,8 @@ class Api:
 
     @_safe
     def import_run(self, discard_changes: bool = False) -> dict:
+        if (no := self._admin_gate("import the workbook again")):
+            return no
         try:
             _, moved = self._ws.import_workbook(user=self._user or "Tugma", discard_changes=bool(discard_changes))
         except PermissionError as e:
@@ -917,6 +923,8 @@ class Api:
 
     def backup_export(self, password: str) -> dict:
         """Save everything into one .tugma file, encrypted with the password."""
+        if (no := self._admin_gate("export a backup")):
+            return no
         if len(password or "") < sync.MIN_PASSWORD:
             return {"error": f"Use a password of at least {sync.MIN_PASSWORD} characters."}
         path = self._save_dialog(f"Tugma backup {datetime.now():%Y-%m-%d %H%M}{sync.EXT}",
@@ -941,6 +949,8 @@ class Api:
                 "statements": out["statements"], "records": out["records"], "fingerprint": out.get("fingerprint", "")}
 
     def backup_pick(self) -> dict:
+        if (no := self._admin_gate("import a backup")):
+            return no
         if not self._window:
             return {"cancelled": True}
         import webview
@@ -954,6 +964,8 @@ class Api:
     @_safe
     def backup_preview(self, path: str, password: str) -> dict:
         """Open the file and work out what importing it would change. Nothing is changed yet."""
+        if (no := self._admin_gate("import a backup")):
+            return no
         self._backup_close()
         try:
             inc = sync.open_backup(path, password)
@@ -982,6 +994,8 @@ class Api:
 
     @_safe
     def backup_apply(self, choices: dict) -> dict:
+        if (no := self._admin_gate("import a backup")):
+            return no
         if not getattr(self, "_sync", None):
             return {"error": "Open the backup again."}
         if not self._user:
@@ -1171,7 +1185,22 @@ class Api:
 
     # ------------------------------------------------------------------ who is using the app
     def _people(self, db) -> list[dict]:
-        return [{"id": u["id"], "name": u["name"], "role": u["role"], "pin": bool(u["pin"])} for u in db.users()]
+        return [{"id": u["id"], "name": u["name"], "role": u["role"], "roleLabel": ROLES.get(u["role"], u["role"]),
+                 "pin": bool(u["pin"])} for u in db.users()]
+
+    def _admin_gate(self, what: str) -> dict | None:
+        """None if the person using the app may do this; else the error to show (System Administrator only)."""
+        if not self._ws.has_db():
+            return None
+        db = self._ws.db()
+        try:
+            if may_admin(db.con, self._user):
+                return None
+            if not self._user:
+                return {"error": "Choose who you are first.", "needUser": True}
+            return {"error": ADMIN_ONLY.format(what), "needAdmin": True}
+        finally:
+            db.close()
 
     @_safe
     def who(self) -> dict:
@@ -1179,7 +1208,8 @@ class Api:
             return {"db": False, "user": ""}
         db = self._ws.db()
         try:
-            return {"db": True, "user": self._user, "users": self._people(db), "last": db.meta("last_user", "")}
+            return {"db": True, "user": self._user, "users": self._people(db), "last": db.meta("last_user", ""),
+                    "hasAdmin": has_sysadmin(db.con), "admin": may_admin(db.con, self._user), "roles": ROLES}
         finally:
             db.close()
 
@@ -1191,7 +1221,7 @@ class Api:
             if u is None:
                 return {"error": "That person isn't on the list."}
             if not pin_ok(u["pin"], pin):
-                return {"error": "That PIN is wrong."}
+                return {"error": "That password is wrong." if u["role"] == "sysadmin" else "That PIN is wrong."}
             self._user = u["name"]
             db.set_meta("last_user", u["name"])
             db.con.commit()
@@ -1230,6 +1260,10 @@ class Api:
     @_safe
     def clear_pin(self, user_id: int, reason: str) -> dict:
         return self._change(lambda rec, db: rec.clear_pin(int(user_id), reason))
+
+    @_safe
+    def user_role(self, user_id: int, role: str, reason: str, password: str = "") -> dict:
+        return self._change(lambda rec, db: rec.set_role(int(user_id), role, reason, password))
 
     # ------------------------------------------------------------------ changes (all logged)
     def _change(self, fn) -> dict:

@@ -65,6 +65,38 @@ def need_reason(reason: str) -> str:
     return r
 
 
+# roles of the people using the app. Only a System Administrator can manage people, share or replace
+# the data, change the release rules, void records and release someone on hold. While nobody is a
+# System Administrator (a new set of records), everyone can do everything, so the coop can set one up.
+ROLES = {"sysadmin": "System Administrator", "admin": "Admin", "officer": "Officer"}
+ADMIN_ONLY = "Only the System Administrator can {}."
+
+
+def check_secret(role: str, secret: str) -> str:
+    """A System Administrator has a password (8+ characters); anyone else an optional 4-digit PIN."""
+    secret = secret or ""
+    if role == "sysadmin":
+        if len(secret) < 8:
+            raise RecordError("A System Administrator's password needs at least 8 characters.")
+    elif secret and (not secret.isdigit() or len(secret) != 4):
+        raise RecordError("A PIN is 4 digits.")
+    return secret
+
+
+def has_sysadmin(con) -> bool:
+    return con.execute("SELECT 1 FROM users WHERE role = 'sysadmin' AND active = 1").fetchone() is not None
+
+
+def is_sysadmin(con, name: str) -> bool:
+    return con.execute("SELECT 1 FROM users WHERE role = 'sysadmin' AND active = 1 AND name = ?",
+                       ((name or "").strip(),)).fetchone() is not None
+
+
+def may_admin(con, name: str) -> bool:
+    """Can this person use the System Administrator's features?"""
+    return not has_sysadmin(con) or is_sysadmin(con, name)
+
+
 def hash_pin(pin: str) -> str:
     salt = os.urandom(16).hex()
     h = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), 200_000).hex()
@@ -85,6 +117,10 @@ class Records:
         self.db, self.con, self.user = db, db.con, user.strip()
 
     # ---------------------------------------------------------------- helpers
+    def _admin_only(self, what: str) -> None:
+        if not may_admin(self.con, self.user):
+            raise RecordError(ADMIN_ONLY.format(what))
+
     def _row(self, table, rid):
         r = audit.row_dict(self.con, table, rid)
         if r is None:
@@ -238,6 +274,7 @@ class Records:
             return done
 
     def void_entry(self, tid: str, reason: str) -> None:
+        self._admin_only("void entries")
         reason = need_reason(reason)
         with self.con:
             t = self._row("transactions", tid)
@@ -331,6 +368,7 @@ class Records:
             return done
 
     def void_loan(self, loan_id, reason: str) -> None:
+        self._admin_only("void loans")
         reason = need_reason(reason)
         with self.con:
             ln = self._row("loans", int(loan_id))
@@ -425,43 +463,89 @@ class Records:
 
     # ---------------------------------------------------------------- people using the app
     def add_user(self, name: str, role: str = "officer", pin: str = "") -> int:
+        if has_sysadmin(self.con):
+            self._admin_only("add people")
         name = " ".join((name or "").split())
         if not name:
             raise RecordError("Type a name.")
-        if pin and (not pin.isdigit() or len(pin) != 4):
-            raise RecordError("A PIN is 4 digits.")
+        role = role if role in ROLES else "officer"
+        pin = check_secret(role, pin)
         with self.con:
             if self.con.execute("SELECT 1 FROM users WHERE name = ? COLLATE NOCASE", (name,)).fetchone():
                 raise RecordError(f"{name} is already on the list.")
-            cur = self._ins("INSERT INTO users(name, role, pin) VALUES(?,?,?)",
-                                   (name, role if role in ("admin", "officer") else "officer", hash_pin(pin) if pin else ""))
+            cur = self._ins("INSERT INTO users(name, role, pin) VALUES(?,?,?)", (name, role, hash_pin(pin) if pin else ""))
             self._log("add", "users", cur.lastrowid)
             return cur.lastrowid
 
+    def set_role(self, user_id: int, role: str, reason: str, password: str = "") -> None:
+        """Change what someone may do. Making someone System Administrator needs a password for them."""
+        self._admin_only("change someone's role")
+        reason = need_reason(reason)
+        if role not in ROLES:
+            raise RecordError("Choose a role.")
+        with self.con:
+            u = self._row("users", int(user_id))
+            if u["role"] == role:
+                raise RecordError(f"{u['name']} is already {ROLES[role]}.")
+            changes = {"role": role}
+            if u["role"] == "sysadmin":
+                n = self.con.execute("SELECT COUNT(*) FROM users WHERE role = 'sysadmin' AND active = 1").fetchone()[0]
+                if n <= 1:
+                    raise RecordError("There must always be a System Administrator. Make someone else one first.")
+                changes["pin"] = ""          # their password was for the System Administrator; they can set a PIN
+            if role == "sysadmin":
+                changes["pin"] = hash_pin(check_secret("sysadmin", password))
+            self._update("users", u["id"], changes, reason, "role")
+
     def set_pin(self, user_id: int, old: str, new: str) -> None:
+        """Someone changes their own PIN (or password, for a System Administrator)."""
         with self.con:
             u = self._row("users", int(user_id))
             if u["name"] != self.user:
                 raise RecordError("Only that person can change their own PIN.")
+            word = "password" if u["role"] == "sysadmin" else "PIN"
             if not pin_ok(u["pin"], old):
-                raise RecordError("The current PIN is wrong.")
-            if new and (not new.isdigit() or len(new) != 4):
-                raise RecordError("A PIN is 4 digits.")
+                raise RecordError(f"The current {word} is wrong.")
+            new = check_secret(u["role"], new)
             self._update("users", u["id"], {"pin": hash_pin(new) if new else ""},
-                         "PIN changed" if new else "PIN removed", "pin")
+                         f"{word} changed" if new else f"{word} removed", "pin")
 
     def clear_pin(self, user_id: int, reason: str) -> None:
-        """Someone else clears a forgotten PIN (logged)."""
+        """The System Administrator clears someone's forgotten PIN (logged)."""
+        self._admin_only("reset a PIN")
         reason = need_reason(reason)
         with self.con:
             u = self._row("users", int(user_id))
+            if u["role"] == "sysadmin":
+                raise RecordError("A System Administrator's password can't be cleared here. "
+                                  "If it's forgotten, set a new one with the command: paluwagan admin <workspace folder>")
             self._update("users", u["id"], {"pin": ""}, reason, "pin cleared")
+
+    def setup_sysadmin(self, name: str, password: str) -> int:
+        """Command line only (`paluwagan admin`): make someone System Administrator with a new password,
+        adding them if needed. It's how the first one is set up and how a forgotten password is reset;
+        it's logged like any other change."""
+        name = " ".join((name or "").split())
+        if not name:
+            raise RecordError("Type a name.")
+        secret = hash_pin(check_secret("sysadmin", password))
+        with self.con:
+            u = self.con.execute("SELECT id FROM users WHERE name = ? COLLATE NOCASE", (name,)).fetchone()
+            if u is None:
+                cur = self._ins("INSERT INTO users(name, role, pin) VALUES(?,?,?)", (name, "sysadmin", secret))
+                self._log("add", "users", cur.lastrowid, "System Administrator set up from the command line")
+                return cur.lastrowid
+            self._update("users", u[0], {"role": "sysadmin", "pin": secret, "active": 1},
+                         "System Administrator set up from the command line", "role")
+            return u[0]
 
     # ---------------------------------------------------------------- release queues
     def _check_holds(self, held: list[str], override: str) -> str:
         """Releasing someone on hold needs a reason; it's logged with the release."""
         if not held:
             return ""
+        if not may_admin(self.con, self.user):
+            raise RecordError("They're on hold (" + "; ".join(held) + "). " + ADMIN_ONLY.format("release someone on hold"))
         if len((override or "").strip()) < 3:
             raise RecordError("They're on hold (" + "; ".join(held) + "). Say why they should be released anyway.")
         return "released despite hold: " + override.strip() + " [held: " + "; ".join(held) + "]"
@@ -599,6 +683,7 @@ class Records:
             self._update("holds", h["id"], {"lifted": reason}, reason, "lift")
 
     def set_setting(self, key: str, value: str, reason: str = "") -> None:
+        self._admin_only("change the release rules")
         from .release import DEFAULTS, ORDER_MODES
         if key not in DEFAULTS:
             raise RecordError(f"Unknown setting '{key}'.")
@@ -619,6 +704,7 @@ class Records:
 
     def set_rotation(self, member_ids: list[int], reason: str = "") -> None:
         """The fixed turn list, first to last. People left out are removed from it."""
+        self._admin_only("change the rotation")
         ids = [int(x) for x in member_ids]
         if len(set(ids)) != len(ids):
             raise RecordError("Someone is on the rotation twice.")

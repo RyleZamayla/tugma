@@ -23,7 +23,8 @@ from datetime import datetime
 GENESIS = "0" * 64
 # tables whose rows must always be explained by the log
 TRACKED = {"members": "id", "transactions": "id", "loans": "id", "loan_payments": "id",
-           "savings_credits": "id", "users": "id"}
+           "savings_credits": "id", "users": "id", "loan_requests": "id", "payouts": "id", "holds": "id",
+           "rotation": "member_id", "settings": "key"}
 
 
 def canon(v) -> str:

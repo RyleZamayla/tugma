@@ -21,7 +21,7 @@ from .db import CoopDB, money
 
 # entry types offered for new entries -> direction
 ENTRY_TYPES = {"Savings": "in", "Loan Payments": "in", "Other money in": "in",
-               "Loans": "out", "transfer charges": "out", "Other money out": "out"}
+               "Loans": "out", "transfer charges": "out", "Other money out": "out", "Payout": "out"}
 ZERO = Decimal("0")
 
 
@@ -127,6 +127,8 @@ class Records:
             raise RecordError(f"Unknown entry type '{type_}'.")
         if type_ == "Loans":
             raise RecordError("Record a loan release with New loan, so the loan is created too.")
+        if type_ == "Payout":
+            raise RecordError("Pay out a member from the Release page, so the payout list stays right.")
         when, amt = day(when), amount(amt)
         with self.con:
             if type_ == "Savings":
@@ -192,6 +194,8 @@ class Records:
                 if k in changes:
                     new[k] = (changes[k] or "").strip()
             credit, pay = self._links(tid)
+            if t["type"] == "Payout" and ({"amount_in", "amount_out", "member_id"} & new.keys()):
+                raise RecordError("A payout's amount and member can't be changed. Void it (the member goes back on the payout list) and pay out again.")
             if pay and "member_id" in new:
                 raise RecordError("A loan payment's member is the borrower. Void it and record it on the right loan.")
             done = self._update("transactions", tid, new, reason)
@@ -230,6 +234,10 @@ class Records:
                 self._update("savings_credits", credit, {"voided": reason}, reason, "void")
             if pay:
                 self._update("loan_payments", pay, {"voided": reason}, reason, "void")
+            po = self.con.execute("SELECT id FROM payouts WHERE transaction_id = ? AND status = 'released'", (tid,)).fetchone()
+            if po:
+                self._update("payouts", po[0], {"status": "waiting", "amount": "", "released": "", "transaction_id": None},
+                             f"payout entry voided: {reason}", "reopen")
 
     # ---------------------------------------------------------------- loans
     def add_loan(self, released, principal, term, member_id=None, new_borrower: str = "", kind: str = "non-member",
@@ -245,25 +253,30 @@ class Records:
         if not ZERO <= rate <= Decimal("0.5"):
             raise RecordError("The interest rate looks wrong (5% a month is 0.05).")
         with self.con:
-            if member_id:
-                m = self._member(member_id)
-            elif new_borrower.strip():
-                m = self._member(self._add_member(new_borrower, kind, ZERO, False, "added with a loan"))
-            else:
-                raise RecordError("Choose the borrower, or type a new borrower's name.")
-            total = principal + (principal * rate * term).quantize(Decimal("0.01")) + charge
-            membership = "Member" if m["kind"] == "member" else "Non-Member"
-            cur = self.con.execute(
-                "INSERT INTO loans(borrower, member_id, membership, released, principal, term, rate, charge, total, note, source)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?, 'app')",
-                (m["name"], m["id"], membership, released.isoformat(), money(principal), term, str(rate), money(charge),
-                 money(total), (note or "").strip()))
-            lid = cur.lastrowid
-            self._log("add", "loans", lid)
-            if release_entry:
-                tid = self._insert_txn("Loans", released, principal, m, admin, note or "loan release", lid)
-                self._update("loans", lid, {"release_txn": tid}, "release entry recorded with the loan", "link")
-            return lid
+            return self._add_loan(released, principal, term, rate, charge, member_id, new_borrower, kind,
+                                  release_entry, admin, note)
+
+    def _add_loan(self, released, principal, term, rate, charge, member_id, new_borrower, kind,
+                  release_entry, admin, note) -> int:
+        if member_id:
+            m = self._member(member_id)
+        elif (new_borrower or "").strip():
+            m = self._member(self._add_member(new_borrower, kind, ZERO, False, "added with a loan"))
+        else:
+            raise RecordError("Choose the borrower, or type a new borrower's name.")
+        total = principal + (principal * rate * term).quantize(Decimal("0.01")) + charge
+        membership = "Member" if m["kind"] == "member" else "Non-Member"
+        cur = self.con.execute(
+            "INSERT INTO loans(borrower, member_id, membership, released, principal, term, rate, charge, total, note, source)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?, 'app')",
+            (m["name"], m["id"], membership, released.isoformat(), money(principal), term, str(rate), money(charge),
+             money(total), (note or "").strip()))
+        lid = cur.lastrowid
+        self._log("add", "loans", lid)
+        if release_entry:
+            tid = self._insert_txn("Loans", released, principal, m, admin, note or "loan release", lid)
+            self._update("loans", lid, {"release_txn": tid}, "release entry recorded with the loan", "link")
+        return lid
 
     def edit_loan(self, loan_id, changes: dict, reason: str) -> dict:
         """changes: any of released, principal, term, charge, rate, member_id, note. Total is worked out again."""
@@ -312,6 +325,10 @@ class Records:
             if n:
                 raise RecordError(f"This loan has {n} payment(s). Void those entries first if they were wrong.")
             self._update("loans", ln["id"], {"voided": reason}, reason, "void")
+            rq = self.con.execute("SELECT id FROM loan_requests WHERE loan_id = ? AND status = 'released'", (ln["id"],)).fetchone()
+            if rq:
+                self._update("loan_requests", rq[0], {"status": "waiting", "loan_id": None},
+                             f"loan voided: {reason}", "reopen")
             if ln["release_txn"]:
                 t = self._row("transactions", ln["release_txn"])
                 if not t["voided"]:
@@ -424,3 +441,183 @@ class Records:
         with self.con:
             u = self._row("users", int(user_id))
             self._update("users", u["id"], {"pin": ""}, reason, "pin cleared")
+
+    # ---------------------------------------------------------------- release queues
+    def _check_holds(self, held: list[str], override: str) -> str:
+        """Releasing someone on hold needs a reason; it's logged with the release."""
+        if not held:
+            return ""
+        if len((override or "").strip()) < 3:
+            raise RecordError("They're on hold (" + "; ".join(held) + "). Say why they should be released anyway.")
+        return "released despite hold: " + override.strip() + " [held: " + "; ".join(held) + "]"
+
+    def add_request(self, amount_, term, requested=None, member_id=None, new_borrower: str = "",
+                    kind: str = "non-member", note: str = "") -> int:
+        a = amount(amount_)
+        try:
+            term = int(term)
+        except (TypeError, ValueError):
+            raise RecordError("The term must be a whole number of months.") from None
+        if not 1 <= term <= 60:
+            raise RecordError("The term must be 1 to 60 months.")
+        when = day(requested or date.today())
+        with self.con:
+            if member_id:
+                m = self._member(member_id)
+            elif (new_borrower or "").strip():
+                m = self._member(self._add_member(new_borrower, kind, ZERO, False, "added with a loan request"))
+            else:
+                raise RecordError("Choose who is asking, or type a new borrower's name.")
+            pos = self.con.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM loan_requests").fetchone()[0]
+            cur = self.con.execute("INSERT INTO loan_requests(member_id, amount, term, requested, position, note)"
+                                   " VALUES(?,?,?,?,?,?)", (m["id"], money(a), term, when.isoformat(), pos, (note or "").strip()))
+            self._log("add", "loan_requests", cur.lastrowid)
+            return cur.lastrowid
+
+    def edit_request(self, req_id, changes: dict, reason: str) -> dict:
+        reason = need_reason(reason)
+        with self.con:
+            r = self._row("loan_requests", int(req_id))
+            if r["status"] != "waiting":
+                raise RecordError("Only a waiting request can be changed.")
+            new = {}
+            if "amount" in changes:
+                new["amount"] = money(amount(changes["amount"]))
+            if "term" in changes:
+                t = int(changes["term"])
+                if not 1 <= t <= 60:
+                    raise RecordError("The term must be 1 to 60 months.")
+                new["term"] = t
+            if "requested" in changes:
+                new["requested"] = day(changes["requested"]).isoformat()
+            if "note" in changes:
+                new["note"] = (changes["note"] or "").strip()
+            done = self._update("loan_requests", r["id"], new, reason)
+            if not done:
+                raise RecordError("Nothing was changed.")
+            return done
+
+    def cancel_request(self, req_id, reason: str) -> None:
+        reason = need_reason(reason)
+        with self.con:
+            r = self._row("loan_requests", int(req_id))
+            if r["status"] != "waiting":
+                raise RecordError("Only a waiting request can be cancelled.")
+            self._update("loan_requests", r["id"], {"status": "cancelled", "closed_reason": reason}, reason, "cancel")
+
+    def release_request(self, req_id, released, charge="0", rate="0.05", admin: str = "", note: str = "",
+                        held: list[str] | None = None, override: str = "") -> int:
+        """Release a waiting request as a loan (with its release entry)."""
+        why = self._check_holds(held or [], override)
+        released = day(released)
+        charge = amount(charge) if str(charge or "0").strip() not in ("", "0", "0.00") else ZERO
+        with self.con:
+            r = self._row("loan_requests", int(req_id))
+            if r["status"] != "waiting":
+                raise RecordError("This request isn't waiting any more.")
+            lid = self._add_loan(released, Decimal(r["amount"]), int(r["term"]), Decimal(str(rate)), charge,
+                                 r["member_id"], "", "", True, admin, note or r["note"])
+            self._update("loan_requests", r["id"], {"status": "released", "loan_id": lid}, why or "released", "release")
+            return lid
+
+    def move(self, kind: str, item_id, direction: int) -> None:
+        """Officers' order: move a waiting item up (-1) or down (+1)."""
+        table = {"loan": "loan_requests", "payout": "payouts"}[kind]
+        with self.con:
+            ids = [r[0] for r in self.con.execute(
+                f"SELECT id FROM {table} WHERE status = 'waiting' ORDER BY position, id")]  # noqa: S608
+            i = ids.index(int(item_id))
+            j = i + (1 if direction > 0 else -1)
+            if not 0 <= j < len(ids):
+                return
+            ids[i], ids[j] = ids[j], ids[i]
+            for pos, rid in enumerate(ids, 1):
+                if self.con.execute(f"SELECT position FROM {table} WHERE id = ?", (rid,)).fetchone()[0] != pos:  # noqa: S608
+                    self._update(table, rid, {"position": pos}, "moved " + ("down" if direction > 0 else "up")
+                                 if rid == int(item_id) else "order shifted", "move")
+
+    def start_payouts(self, year: int) -> int:
+        """Put every member on the year's payout list (members already on it are skipped)."""
+        n = 0
+        with self.con:
+            pos = self.con.execute("SELECT COALESCE(MAX(position), 0) FROM payouts WHERE year = ?", (int(year),)).fetchone()[0]
+            for (mid,) in self.con.execute("SELECT id FROM members WHERE kind = 'member' AND id NOT IN "
+                                           "(SELECT member_id FROM payouts WHERE year = ?) ORDER BY id", (int(year),)).fetchall():
+                pos += 1
+                cur = self.con.execute("INSERT INTO payouts(member_id, year, position) VALUES(?,?,?)", (mid, int(year), pos))
+                self._log("add", "payouts", cur.lastrowid, f"payout list for {year}")
+                n += 1
+        return n
+
+    def release_payout(self, payout_id, when, amt, admin: str = "", note: str = "",
+                       held: list[str] | None = None, override: str = "") -> str:
+        why = self._check_holds(held or [], override)
+        when, a = day(when), amount(amt)
+        with self.con:
+            p = self._row("payouts", int(payout_id))
+            if p["status"] != "waiting":
+                raise RecordError("This member was already paid out.")
+            m = self._member(p["member_id"])
+            tid = self._insert_txn("Payout", when, a, m, admin, note or f"year-end payout {p['year']}")
+            self._update("payouts", p["id"], {"status": "released", "amount": money(a), "released": when.isoformat(),
+                                              "transaction_id": tid}, why or "paid out", "release")
+            return tid
+
+    def add_hold(self, member_id, reason: str) -> int:
+        reason = need_reason(reason)
+        with self.con:
+            m = self._member(member_id)
+            if self.con.execute("SELECT 1 FROM holds WHERE member_id = ? AND lifted = ''", (m["id"],)).fetchone():
+                raise RecordError(f"{m['name']} is already on hold. Lift that hold first, or add to its reason.")
+            cur = self.con.execute("INSERT INTO holds(member_id, reason, since) VALUES(?,?,?)",
+                                   (m["id"], reason, date.today().isoformat()))
+            self._log("hold", "holds", cur.lastrowid, reason)
+            return cur.lastrowid
+
+    def lift_hold(self, hold_id, reason: str) -> None:
+        reason = need_reason(reason)
+        with self.con:
+            h = self._row("holds", int(hold_id))
+            if h["lifted"]:
+                raise RecordError("This hold was already lifted.")
+            self._update("holds", h["id"], {"lifted": reason}, reason, "lift")
+
+    def set_setting(self, key: str, value: str, reason: str = "") -> None:
+        from .release import DEFAULTS, ORDER_MODES
+        if key not in DEFAULTS:
+            raise RecordError(f"Unknown setting '{key}'.")
+        value = str(value)
+        if key.startswith("order_") and value not in ORDER_MODES:
+            raise RecordError("Choose one of the three ways to order.")
+        if key.startswith("hold_") and key != "hold_bank_days" and value not in ("0", "1"):
+            raise RecordError("That setting is on or off.")
+        if key == "hold_bank_days" and not (value.isdigit() and 1 <= int(value) <= 366):
+            raise RecordError("Days must be 1 to 366.")
+        with self.con:
+            if self.con.execute("SELECT 1 FROM settings WHERE key = ?", (key,)).fetchone():
+                self._update("settings", key, {"value": value}, reason or "setting changed")
+            else:
+                self.con.execute("INSERT INTO settings(key, value) VALUES(?, ?)", (key, value))
+                audit.append(self.con, self.user, "set", "settings", key, reason or f"was {DEFAULTS[key]} (default)",
+                             None, audit.row_dict(self.con, "settings", key))
+
+    def set_rotation(self, member_ids: list[int], reason: str = "") -> None:
+        """The fixed turn list, first to last. People left out are removed from it."""
+        ids = [int(x) for x in member_ids]
+        if len(set(ids)) != len(ids):
+            raise RecordError("Someone is on the rotation twice.")
+        with self.con:
+            for mid in ids:
+                self._member(mid)
+            have = {r[0]: r[1] for r in self.con.execute("SELECT member_id, position FROM rotation")}
+            for mid, pos in list(have.items()):
+                if mid not in ids:
+                    before = audit.row_dict(self.con, "rotation", mid)
+                    self.con.execute("DELETE FROM rotation WHERE member_id = ?", (mid,))
+                    audit.append(self.con, self.user, "remove", "rotation", mid, reason or "taken off the rotation", before, None)
+            for pos, mid in enumerate(ids, 1):
+                if mid not in have:
+                    self.con.execute("INSERT INTO rotation(member_id, position) VALUES(?, ?)", (mid, pos))
+                    self._log("add", "rotation", mid, reason or "added to the rotation")
+                elif have[mid] != pos:
+                    self._update("rotation", mid, {"position": pos}, reason or "rotation reordered", "move")

@@ -20,7 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 
 DB_FILE = "tugma.db"
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ZERO = Decimal("0")
 
 SCHEMA = """
@@ -74,6 +74,48 @@ CREATE TABLE IF NOT EXISTS users (
     role    TEXT NOT NULL DEFAULT 'officer',
     pin     TEXT NOT NULL DEFAULT '',
     active  INTEGER NOT NULL DEFAULT 1
+);
+
+-- release queues (v3): loan requests waiting for money, and the year-end payout
+CREATE TABLE IF NOT EXISTS loan_requests (
+    id             INTEGER PRIMARY KEY,
+    member_id      INTEGER NOT NULL REFERENCES members(id),
+    amount         TEXT NOT NULL,
+    term           INTEGER NOT NULL,
+    requested      TEXT NOT NULL,                       -- date asked (first come, first served)
+    position       INTEGER NOT NULL DEFAULT 0,          -- officers' order
+    status         TEXT NOT NULL DEFAULT 'waiting',     -- waiting / released / cancelled
+    loan_id        INTEGER REFERENCES loans(id),
+    note           TEXT NOT NULL DEFAULT '',
+    closed_reason  TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS payouts (
+    id              INTEGER PRIMARY KEY,
+    member_id       INTEGER NOT NULL REFERENCES members(id),
+    year            INTEGER NOT NULL,
+    position        INTEGER NOT NULL DEFAULT 0,
+    status          TEXT NOT NULL DEFAULT 'waiting',    -- waiting / released
+    amount          TEXT NOT NULL DEFAULT '',           -- what was paid out
+    released        TEXT NOT NULL DEFAULT '',
+    transaction_id  TEXT REFERENCES transactions(id),
+    UNIQUE (member_id, year)
+);
+-- someone held back from any release by an officer; lifted = the reason it was lifted
+CREATE TABLE IF NOT EXISTS holds (
+    id         INTEGER PRIMARY KEY,
+    member_id  INTEGER NOT NULL REFERENCES members(id),
+    reason     TEXT NOT NULL,
+    since      TEXT NOT NULL,
+    lifted     TEXT NOT NULL DEFAULT ''
+);
+-- fixed rotation (turn list) and release settings
+CREATE TABLE IF NOT EXISTS rotation (
+    member_id  INTEGER PRIMARY KEY REFERENCES members(id),
+    position   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (
+    key    TEXT PRIMARY KEY,
+    value  TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS audit (
@@ -213,10 +255,16 @@ class CoopDB:
 
     def upgrade(self) -> None:
         """v1 (v1.1 import) -> v2: savings grid -> savings_credits, users, and a baseline in the audit log.
-        The caller backs the file up first."""
-        from . import audit
+        v2 -> v3: the release tables (created empty by SCHEMA). The caller backs the file up first."""
         if not self.needs_upgrade():
             return
+        if self.version() < 2:
+            self._upgrade_v2()
+        with self.con:
+            self.set_meta("schema_version", str(SCHEMA_VERSION))
+
+    def _upgrade_v2(self) -> None:
+        from . import audit
         with self.con:
             old = self.con.execute("SELECT name FROM sqlite_master WHERE name = 'savings'").fetchone()
             if old:
@@ -231,7 +279,6 @@ class CoopDB:
             audit.baseline(self.con, "Tugma", "upgrade",
                            "Upgraded to keep an audit log. Earlier history: "
                            + "; ".join(f"{h['at']} {h['action']} {h['detail']}" for h in hist))
-            self.set_meta("schema_version", str(SCHEMA_VERSION))
 
     @classmethod
     def open_in(cls, folder: str | Path) -> "CoopDB":
@@ -283,6 +330,10 @@ class CoopDB:
             m = out.setdefault(r["member_id"], {})
             m[(r["year"], r["month"])] = m.get((r["year"], r["month"]), ZERO) + dec(r["amount"])
         return out
+
+    def setting(self, key: str, default: str = "") -> str:
+        r = self.con.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return r[0] if r else default
 
     def users(self) -> list[sqlite3.Row]:
         return self.con.execute("SELECT * FROM users WHERE active = 1 ORDER BY name COLLATE NOCASE").fetchall()

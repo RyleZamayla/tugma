@@ -5,7 +5,8 @@
 const $ = (s, el = document) => el.querySelector(s);
 const content = () => $("#content");
 const S = {
-  page: "files", reviewTab: "suggestions", doneTab: "matched", member: null, q: "",
+  page: "files", matchTab: "overview", lastReview: "suggestions", lastDone: "matched", member: null, q: "",
+  memberId: null, memTab: "list", loanTab: "open", loanKind: "", loanQ: "", coop: null,
   items: {}, cards: {}, files: null, counts: null,
   f: {}, facets: null, moreFilters: false,
 };
@@ -59,6 +60,9 @@ function toast(text, kind = "") {
 function setTitle(t, sub = "") { $("#title").textContent = t; $("#subtitle").textContent = sub; }
 
 const ICONS = {
+  coop: '<path d="M3 10.5L12 4l9 6.5"/><path d="M5 9.5V20h14V9.5"/><path d="M10 20v-5h4v5"/>',
+  loans: '<rect x="2.5" y="6" width="19" height="12" rx="2"/><circle cx="12" cy="12" r="2.6"/><path d="M6 9.5v5M18 9.5v5"/>',
+  matching: '<path d="M7 7h10M7 7l3-3M7 7l3 3"/><path d="M17 17H7M17 17l-3-3M17 17l-3 3"/>',
   files: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   summary: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   review: '<path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h9"/>',
@@ -76,9 +80,10 @@ document.querySelectorAll(".nav").forEach(n => {
 
 // ------------------------------------------------------------------ navigation
 const PAGES = {};
+const home = () => (S.files && S.files.coop && S.files.coop.db) ? "coop" : "matching";
 async function go(page, opts = {}) {
   if (page === "search" && S.page !== "search") {
-    S.beforeSearch = { page: S.page, reviewTab: S.reviewTab, doneTab: S.doneTab };
+    S.beforeSearch = { page: S.page, matchTab: S.matchTab };
     S.searchPinned = !!opts.pinned;           // opened on purpose (sidebar / filters), not just by typing
   }
   delete opts.pinned;
@@ -109,23 +114,33 @@ async function refreshBadges() {
       const s = await call("summary");
       S.counts = s.counts;
       const n = s.counts.suggestions + s.counts.check + s.counts.bank + s.counts.sheet;
-      const rb = $("#b-review");
+      const rb = $("#b-match");
       rb.textContent = n.toLocaleString();
       rb.classList.toggle("hidden", !n);
       rb.classList.toggle("hot", n > 0);
       $("#subtitle").dataset.period = range(s.start, s.end);
+    }
+    const lb = $("#b-loans");
+    lb.classList.add("hidden");
+    if (f.coop && f.coop.db) {
+      const c = S.coop = await call("coop");
+      const od = c.loans ? c.loans.overdue : 0;
+      lb.textContent = od;
+      lb.classList.toggle("hidden", !od);
+      lb.classList.toggle("hot", od > 0);
     }
   } catch (e) { /* toast already shown */ }
 }
 
 // ------------------------------------------------------------------ files page
 PAGES.files = async function () {
-  setTitle("Your files", "Add every BPI statement and the Paluwagan workbook");
+  setTitle("Your files", "BPI statements, the Paluwagan workbook and the coop records");
   const f = S.files = await call("files");
   const bk = (await call("backups")).backups;
   const st = f.statements, wb = f.workbook;
   const stOk = st.some(s => !s.error);
   const wbOk = wb && !wb.error;
+  const coop = f.coop || { db: false };
 
   const stRows = st.length ? st.map(s => s.error ? `
       <tr><td colspan="3"><b>${esc(s.file)}</b><div class="small" style="color:var(--bad)">${esc(s.error)}</div></td>
@@ -151,21 +166,31 @@ PAGES.files = async function () {
         ${accWarn}
       </div></div>
 
-    <div class="card"><div class="hd"><span class="step ${wbOk ? "done" : ""}">2</span><h2>Paluwagan workbook</h2>
-      <div class="right"><button class="btn ${wbOk ? "" : "primary"}" data-act="pickWb">${wbOk ? "Choose a newer copy…" : "Choose workbook…"}</button></div></div>
-      <div class="bd"><p class="lead">The Excel file with the <b>${esc(f.sheet)}</b> sheet, where the admins log every deposit and withdrawal.
-        Choose it again whenever it has been updated.</p>
-        ${wb ? (wb.error ? `<div class="gap missing"><div class="txt"><b>${esc(wb.name)}</b>: ${esc(wb.error)}</div></div>`
+    <div class="card"><div class="hd"><span class="step ${wbOk || f.bookOnDisk ? "done" : ""}">2</span><h2>Paluwagan workbook</h2>
+      <div class="right"><button class="btn ${wbOk || f.bookOnDisk ? "" : "primary"}" data-act="pickWb">${f.bookOnDisk ? "Choose a newer copy…" : "Choose workbook…"}</button></div></div>
+      <div class="bd"><p class="lead">${coop.db ? `Only needed to import the coop records again. The app now keeps the entries itself.`
+        : `The Excel file with the <b>${esc(f.sheet)}</b> sheet, where the admins log every deposit and withdrawal. Choose it again whenever it has been updated.`}</p>
+        ${wb && !wb.db ? (wb.error ? `<div class="gap missing"><div class="txt"><b>${esc(wb.name)}</b>: ${esc(wb.error)}</div></div>`
           : `<div class="target"><div class="grow"><b>${esc(wb.name)}</b><div class="small muted">${plural(wb.rows, "entry", "entries")} on the ${esc(f.sheet)} sheet · ${range(wb.first, wb.last)}</div></div><span class="pill good">✓ Ready</span></div>`)
-        : `<div class="muted">No workbook yet.</div>`}
+        : f.bookOnDisk ? `<div class="target"><div class="grow"><b>${esc(f.bookOnDisk)}</b><div class="small muted">in the workspace</div></div></div>`
+        : `<div class="muted">No workbook in the workspace.</div>`}
         <div class="drop">Or drag statement PDFs and the workbook from Finder or File Explorer and drop them anywhere in this window.</div>
       </div></div>
 
-    <div class="card"><div class="hd"><span class="step ${f.periods.some(p => p.status === "missing") ? "" : "done"}">3</span><h2>Which dates have a statement</h2></div>
+    <div class="card"><div class="hd"><span class="step ${coop.db ? "done" : ""}">3</span><h2>Coop records</h2>
+      <div class="right"><button class="btn ${coop.db ? "" : "primary"}" data-act="importWb" ${f.bookOnDisk ? "" : "disabled"}>${coop.db ? "Import again…" : "Import the workbook…"}</button></div></div>
+      <div class="bd">${coop.db ? `<div class="target"><div class="grow"><b>Coop records ${esc(coop.year)}</b>
+          <div class="small muted">Imported from ${esc(coop.from)} on ${d((coop.at || "").slice(0, 10))}${wb && wb.db ? ` · ${plural(wb.rows, "entry", "entries")} · ${range(wb.first, wb.last)}` : ""}</div></div>
+          <span class="pill good">✓ In use</span></div>
+        <p class="small muted" style="margin:10px 0 0">Importing again replaces the records with the workbook's current contents. The current records are saved as a backup first.</p>`
+      : `<p class="lead" style="margin:0">Copy the members, savings, loans and every entry from the workbook into the app. You'll see a report of anything that
+          doesn't add up before anything is saved. After that, the Coop summary, Loans and Members pages work from these records.</p>`}</div></div>
+
+    <div class="card"><div class="hd"><span class="step ${f.periods.some(p => p.status === "missing") ? "" : "done"}">4</span><h2>Which dates have a statement</h2></div>
       <div class="bd">${coverageHtml(f)}</div></div>
 
     <div class="btns" style="justify-content:flex-end;margin-bottom:18px">
-      <button class="btn good" data-act="toSummary" ${f.ready ? "" : "disabled"}>Go to the summary →</button>
+      <button class="btn good" data-act="toSummary" ${f.ready || coop.db ? "" : "disabled"}>${coop.db ? "Go to the Coop summary →" : "Go to Bank matching →"}</button>
     </div>
 
     ${startOverHtml(bk)}
@@ -177,6 +202,7 @@ function startOverHtml(bk) {
     const [day, time] = b.name.split(" ");
     const label = b.name.includes(" – ") ? b.name.split(" – ").slice(1).join(" – ") : "";
     const what = [b.statements ? plural(b.statements, "statement") : "", b.workbooks.length ? b.workbooks.map(esc).join(", ") : "",
+      b.database ? "coop records" : "",
       plural(b.decisions, "decision")].filter(Boolean).join(" · ");
     return `<tr><td><b>${d(day)}</b> <span class="muted">${time ? time.slice(0, 2) + ":" + time.slice(2, 4) + ":" + time.slice(4, 6) : ""}</span>
         ${label ? `<div class="small muted">${esc(label)}</div>` : ""}</td><td class="small">${what}</td>
@@ -228,11 +254,11 @@ function coverageHtml(f) {
 }
 
 // ------------------------------------------------------------------ summary page
-PAGES.summary = async function () {
+async function matchOverview() {
   const s = await call("summary");
   if (s.notReady) return notReady();
   S.counts = s.counts;
-  setTitle("Summary", `${range(s.start, s.end)} · ${plural(s.statements, "statement")} · ${s.workbook}`);
+  setTitle("Bank matching", `${range(s.start, s.end)} · ${plural(s.statements, "statement")} · ${s.workbook}`);
   const gap = cents(s.gap);
   const agree = gap === 0;
   const pct = s.sheetRows ? Math.round(s.sheetFound / s.sheetRows * 100) : 0;
@@ -260,7 +286,7 @@ PAGES.summary = async function () {
       <td class="r num">${cents(m.openBank) ? peso(m.openBank) : '<span class="muted">–</span>'}</td>
       <td class="r num">${cents(m.openSheet) ? peso(m.openSheet) : '<span class="muted">–</span>'}</td></tr>`).join("");
 
-  content().innerHTML = `<div class="page">
+  content().innerHTML = `<div class="page">${matchGroups("overview", s.counts)}
     ${s.verified ? "" : `<div class="gap missing" style="margin-bottom:18px"><div class="txt"><b>A statement didn't read correctly.</b> ${s.problems.map(esc).join("<br>")}</div>
       <button class="btn sm" data-act="goFiles">Check files</button></div>`}
     <div class="card hero">
@@ -303,7 +329,7 @@ PAGES.summary = async function () {
         <th class="r">Bank out</th><th class="r">Sheet out</th><th class="r">Bank, not in sheet</th><th class="r">Sheet, not in bank</th></tr></thead>
         <tbody>${months}</tbody></table></div></div>
   </div>`;
-};
+}
 
 function holderHtml(h, f) {
   const net = cents(h.net);
@@ -314,7 +340,7 @@ function holderHtml(h, f) {
   const holder = `<div class="card"><div class="hd"><h2>Account holder's own money</h2></div><div class="bd">
     <p class="small muted" style="margin:0 0 10px">This account also carries the account holder's personal money. Mark bank lines as
       <span class="pill holder">Account holder's own</span> with the <b>Holder's own</b> button, or say which bank names are the holder on the
-      <a href="#" data-act="goNames">Bank names</a> page. Those lines are kept out of the matching.</p>
+      <a href="#" data-act="goNames">Members → Bank names</a> page. Those lines are kept out of the matching.</p>
     <table class="kv">
       <tr class="click" data-act="openList" data-target="personal"><td>Put in by the holder<div class="small muted">${plural(h.marked, "line")} marked by you · ${plural(h.byName, "line")} under the holder's own name</div></td><td class="amt num">${peso(h.in)}</td></tr>
       <tr class="click" data-act="openList" data-target="personal"><td>Taken out by the holder</td><td class="amt num">${pesoC(-cents(h.out))}</td></tr>
@@ -347,7 +373,7 @@ function holderHtml(h, f) {
 function notReady() {
   setTitle("Almost there", "");
   content().innerHTML = `<div class="page"><div class="card"><div class="empty"><div class="big">📄</div>
-    Add the BPI statements and the Paluwagan workbook first.<div style="margin-top:14px">
+    Add the BPI statements, and the Paluwagan workbook or the coop records, first.<div style="margin-top:14px">
     <button class="btn primary" data-act="goFiles">Go to Files</button></div></div></div></div>`;
 }
 
@@ -661,8 +687,19 @@ const DONE_TABS = [
   ["charges", "Bank charges & shop payments", "Transfer fees, interest, tax, phone reloads and 'Payment to Merchant' debits. These belong to the bank account, not to members, so they're never expected in the sheet."],
 ];
 
-async function listPage(tabs, key, title) {
-  const tab = S[key];
+const MATCH_GROUPS = [["overview", "Overview"], ["review", "To review"], ["done", "Matched & set aside"]];
+const tabGroup = t => t === "overview" ? "overview" : REVIEW_TABS.some(x => x[0] === t) ? "review" : "done";
+function matchGroups(tab, c) {
+  const g = tabGroup(tab);
+  const left = c ? c.suggestions + c.check + c.bank + c.sheet : 0;
+  return `<div class="matchnav"><div class="seg">${MATCH_GROUPS.map(([k, l]) =>
+    `<button class="${g === k ? "on" : ""}" data-act="matchGroup" data-g="${k}">${l}${k === "review" && left ? ` · ${left.toLocaleString()}` : ""}</button>`).join("")}</div></div>`;
+}
+async function listPage() {
+  const tab = S.matchTab;
+  const key = tabGroup(tab) === "review" ? "reviewTab" : "doneTab";
+  const tabs = key === "reviewTab" ? REVIEW_TABS : DONE_TABS;
+  const title = "Bank matching";
   const res = await call("items", tab, S.f);
   if (res.notReady) return notReady();
   S.counts = res.counts;
@@ -703,8 +740,8 @@ async function listPage(tabs, key, title) {
   const showCount = t => res.shown && res.shown[t] !== undefined
     ? `<span class="n">${res.shown[t].toLocaleString()}<span class="of"> / ${n[t].toLocaleString()}</span></span>`
     : `<span class="n">${n[t].toLocaleString()}</span>`;
-  content().innerHTML = `<div class="page">
-    <nav class="tabbar">${tabs.map(t => `<button class="tb ${t[0] === tab ? "on" : ""}" data-act="tab" data-key="${key}" data-tab="${t[0]}">${t[1]}${showCount(t[0])}</button>`).join("")}</nav>
+  content().innerHTML = `<div class="page">${matchGroups(tab, c)}
+    <nav class="tabbar">${tabs.map(t => `<button class="tb ${t[0] === tab ? "on" : ""}" data-act="tab" data-tab="${t[0]}">${t[1]}${showCount(t[0])}</button>`).join("")}</nav>
     ${filterBar(key === "reviewTab" ? "review" : "done")}
     <div class="card">
       <div class="lhd"><div class="lt"><h2>${info[1]}</h2>
@@ -726,26 +763,302 @@ function howFoundBody() {
     <p><b>Different accounts:</b> transfers from other banks (InstaPay/ELINK) don't carry the sender's name, so the app can only use amount and date. Its check says so. When a name <i>is</i> shown and doesn't match the member, the match is flagged ✕ unless that person has paid for the member before.</p>
   </div>`;
 }
-PAGES.review = () => listPage(REVIEW_TABS, "reviewTab", "To review");
-PAGES.done = () => listPage(DONE_TABS, "doneTab", "Matched & set aside");
+PAGES.matching = () => {
+  const g = tabGroup(S.matchTab);
+  if (g === "review") S.lastReview = S.matchTab;
+  if (g === "done") S.lastDone = S.matchTab;
+  return g === "overview" ? matchOverview() : listPage();
+};
 
-// ------------------------------------------------------------------ members
+// ------------------------------------------------------------------ shared bits for the coop pages
+const BANK_PILL = { "in bank": ["good", "In bank"], "not in bank": ["warn", "Not in bank"], "possible match": ["info", "Possible match"],
+  "no statement": ["", "No statement"], "set aside": ["", "Set aside"] };
+const bankPill = st => st ? `<span class="pill ${BANK_PILL[st]?.[0] || ""}">${esc(BANK_PILL[st]?.[1] || st)}</span>` : "";
+const money0 = v => cents(v) ? peso(v) : '<span class="muted">–</span>';
+const shareTxt = n => `${Number(n).toLocaleString()} share${Number(n) === 1 ? "" : "s"}`;
+const LOAN_PILL = { overdue: ["bad", "Overdue"], active: ["info", "Active"], paid: ["good", "Paid"] };
+function loanPill(x) {
+  const [cls, txt] = LOAN_PILL[x.status] || ["", x.status];
+  return `<span class="pill ${cls}">${txt}${x.status === "overdue" ? ` · ${plural(x.monthsBehind, "month")}` : ""}</span>`;
+}
+function addMonths(iso, n) {
+  const [y, m, dd] = iso.split("-").map(Number);
+  const t = new Date(Date.UTC(y, m - 1 + n, 1));
+  const last = new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() + 1, 0)).getUTCDate();
+  t.setUTCDate(Math.min(dd, last));
+  return t.toISOString().slice(0, 10);
+}
+function noDbHtml(what) {
+  const wb = S.files && S.files.bookOnDisk;
+  return `<div class="page"><div class="card"><div class="empty"><div class="big">🏠</div>
+    <b>No coop records yet.</b><p class="small muted" style="max-width:520px;margin:8px auto 0">${what}
+      Import the Paluwagan workbook once: members, savings, loans and every Trans entry are copied into the app.
+      The workbook isn't changed, and you can import again until the numbers are right.</p>
+    <div style="margin-top:14px">${wb ? `<button class="btn primary" data-act="importWb">Import ${esc(wb)}…</button>`
+      : `<button class="btn primary" data-act="goFiles">Add the workbook on the Files page</button>`}</div></div></div></div>`;
+}
+
+// ------------------------------------------------------------------ coop summary
+PAGES.coop = async function () {
+  const c = S.coop = await call("coop");
+  if (c.noDb) { setTitle("Coop summary", ""); content().innerHTML = noDbHtml("The Coop Summary, Loans and Members pages work from the coop records."); return; }
+  const im = c.import;
+  setTitle(`Coop summary ${c.year}`, `${plural(c.members, "member")} · ${plural(c.non_members, "non-member borrower")}` +
+    (im.from ? ` · imported from ${im.from} on ${d(im.at.slice(0, 10))}` : ""));
+  const lo = c.loans;
+  const sheetDiv = c.sheet && c.sheet.divisor;
+  const sheetSph = c.sheet && c.sheet.totals && c.sheet.totals.share_per_head;
+  const tile = (k, v, dsc, act = "") => `<div class="card tile ${act ? "click" : ""}" ${act}><div class="k">${k}</div><div class="v num">${v}</div><div class="d">${dsc}</div></div>`;
+
+  const alerts = c.overdue.length || c.dueSoon.length ? `<div class="card"><div class="hd"><h2>Loans that need attention</h2>
+      <div class="right"><button class="btn sm" data-act="goLoans" data-tab="overdue">All loans →</button></div></div>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Borrower</th><th>Released</th><th class="r">Balance</th>
+        <th class="r">Behind</th><th>Last instalment was due</th><th></th></tr></thead><tbody>
+      ${c.overdue.map(x => `<tr class="click" data-act="openLoan" data-id="${x.id}">
+        <td><b>${esc(x.borrower)}</b><div class="small muted">${esc(x.membership)}</div></td><td>${d(x.released)}</td>
+        <td class="r num">${peso(x.balance)}</td><td class="r num"><b style="color:var(--bad)">${peso(x.behind)}</b></td>
+        <td>${d(x.dueDate)}</td><td>${loanPill(x)}</td></tr>`).join("")}
+      ${c.dueSoon.map(x => `<tr class="click" data-act="openLoan" data-id="${x.id}">
+        <td><b>${esc(x.borrower)}</b></td><td>${d(x.released)}</td><td class="r num">${peso(x.balance)}</td>
+        <td class="r muted">–</td><td>next ${d(x.nextDue)}</td><td><span class="pill info">Due soon</span></td></tr>`).join("")}
+      </tbody></table></div></div>`
+    : `<div class="card"><div class="bd"><span class="pill good">✓</span> No loan is behind on its payments.</div></div>`;
+
+  const b = c.bank;
+  const gap = b ? cents(b.gap) : 0;
+  const bankCard = `<div class="card"><div class="hd"><h2>Bank check</h2>
+      <div class="right"><button class="btn sm" data-act="goMatching">Bank matching →</button></div></div><div class="bd">
+      ${!b ? `<p class="small muted" style="margin:0">Add the BPI statements on the Files page to check the coop records against the bank.</p>
+        <div style="margin-top:10px"><button class="btn sm" data-act="goFiles">Add statements</button></div>`
+      : `<table class="kv">
+        <tr><td>Statements</td><td class="amt">${range(b.start, b.end)}${b.verified ? "" : ' <span class="pill bad">read problem</span>'}</td></tr>
+        <tr><td>Bank vs the records (${range(b.start, b.end)})</td><td class="amt num">${gap ? `<b style="color:var(--warn)">${peso(b.gap, true)}</b>` : '<span class="pill good">✓ agree</span>'}</td></tr>
+        <tr><td>Still to review</td><td class="amt num">${b.left.toLocaleString()}</td></tr>
+        ${b.fund ? `<tr><td>Bank on ${d(b.fund.end)}, without the holder's own money</td><td class="amt num">${peso(b.fund.in_bank)}</td></tr>` : ""}
+      </table>`}</div></div>`;
+
+  const offEach = c.officers ? ` · ${c.officers} officer${c.officers === 1 ? "" : "s"} × ${peso(c.per_officer)}` : "";
+  const profit = `<div class="card"><div class="hd"><h2>Profit share</h2></div><div class="bd"><table class="kv">
+      <tr><td>Loan profit (interest on ${c.year} loans)</td><td class="amt num">${peso(c.loan_profit)}</td></tr>
+      <tr class="sub"><td>Officer incentive (${Math.round(Number(c.rates.officer) * 100)}% of loan profit${offEach})</td><td class="amt num">${pesoC(-cents(c.officer_incentive))}</td></tr>
+      <tr><td>To share between the members</td><td class="amt num">${pesoC(cents(c.loan_profit) - cents(c.officer_incentive))}</td></tr>
+      <tr class="sub"><td>÷ members' shares</td><td class="amt num">${Number(c.shares).toLocaleString()}</td></tr>
+      <tr class="total"><td>Share per head</td><td class="amt num">${peso(c.share_per_head)}</td></tr></table>
+      ${sheetDiv && Number(sheetDiv) !== Number(c.shares) ? `<p class="small muted" style="margin:10px 0 0">The Summary sheet divided by a typed-in ${esc(sheetDiv)} shares
+        (${peso(sheetSph)} per head). The app counts the members' shares instead.</p>` : ""}</div></div>`;
+
+  const cash = `<div class="card"><div class="hd"><h2>Cash on hand</h2></div><div class="bd"><table class="kv">
+      <tr><td>Coop savings</td><td class="amt num">${peso(c.savings)}</td></tr>
+      <tr><td>Loan profit</td><td class="amt num">${peso(c.loan_profit)}</td></tr>
+      <tr><td><b>Total coop funds</b></td><td class="amt num"><b>${peso(c.total_funds)}</b></td></tr>
+      <tr class="sub"><td>Still out on loans (unpaid)</td><td class="amt num">${pesoC(-cents(c.unpaid))}</td></tr>
+      <tr class="total"><td>Expected cash on hand</td><td class="amt num">${peso(c.expected_coh)}</td></tr>
+      <tr><td>Logged cash: every entry in − out<div class="small muted">${Object.entries(c.coh_by_admin).map(([k, v]) => `${esc(k)} ${peso(v)}`).join(" · ")}</div></td>
+        <td class="amt num">${peso(c.actual_coh)}</td></tr>
+      <tr class="total"><td>${cents(c.coh_diff) ? "Logged cash vs expected" : "They agree"}</td><td class="amt num">${cents(c.coh_diff) ? `<b style="color:var(--warn)">${peso(c.coh_diff, true)}</b>` : '<span class="pill good">✓</span>'}</td></tr>
+    </table><p class="small muted" style="margin:10px 0 0">Expected cash is what the coop should hold if every loan instalment had been collected and logged.
+      A difference usually means unlogged entries or interest not yet collected. Check the loans and entries before drawing conclusions.</p></div></div>`;
+
+  const t = c.totals;
+  const payout = `<div class="card"><div class="hd"><h2>Members' payout</h2><span class="muted small">if the coop year closed today</span></div>
+    <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Member</th><th class="r">Shares</th><th class="r">Savings</th>
+      <th class="r">Profit share</th><th class="r">Officer incentive</th><th class="r">Loan deductions</th><th class="r">Final</th></tr></thead><tbody>
+      ${c.rows.map(r => `<tr class="click" data-act="goMemberId" data-id="${r.id}"><td><b>${esc(r.name)}</b>${r.officer ? ' <span class="pill info">officer</span>' : ""}</td>
+        <td class="r num">${Number(r.shares).toLocaleString()}</td><td class="r num">${peso(r.savings)}</td><td class="r num">${peso(r.profit_share)}</td>
+        <td class="r num">${money0(r.incentive)}</td><td class="r num">${cents(r.loan_deductions) ? `<span style="color:var(--bad)">${pesoC(-cents(r.loan_deductions))}</span>` : '<span class="muted">–</span>'}</td>
+        <td class="r num"><b>${peso(r.final)}</b></td></tr>`).join("")}
+      <tr class="total"><td>Total</td><td class="r num">${Number(c.shares).toLocaleString()}</td><td class="r num">${peso(t.savings)}</td><td class="r num">${peso(t.profit_share)}</td>
+        <td class="r num">${peso(t.incentive)}</td><td class="r num">${pesoC(-cents(t.loan_deductions))}</td><td class="r num">${peso(t.final)}</td></tr>
+    </tbody></table><p class="small muted" style="margin:10px 0 0">Loan deductions are each member's unpaid loan balances. Profit shares are rounded to the centavo,
+      so they can differ from the total to share by a few centavos.</p></div></div>`;
+
+  const rep = (im.report || []).map(x => `<li><span class="pill ${x.level === "good" ? "good" : x.level === "warn" ? "warn" : ""}">${x.level === "good" ? "✓" : x.level === "warn" ? "!" : "i"}</span>
+      <b>${esc(x.title)}</b>${x.detail ? `<div class="small muted">${esc(x.detail)}</div>` : ""}</li>`).join("");
+
+  content().innerHTML = `<div class="page">
+    <div class="tiles four">
+      ${tile("Coop savings", peso(c.savings), `${plural(c.members, "member")} · ${Number(c.shares).toLocaleString()} shares`)}
+      ${tile("Loan profit", peso(c.loan_profit), `${plural(lo.count, "loan")} · ${peso(lo.released)} released in ${c.year}`)}
+      ${tile("Unpaid loans", peso(c.unpaid), lo.overdue ? `<b style="color:var(--bad)">${plural(lo.overdue, "loan")} overdue</b> · ${peso(lo.behind)} behind` : `${plural(lo.active, "active loan")}`, 'data-act="goLoans" data-tab="open"')}
+      ${tile("Share per head", peso(c.share_per_head), `${peso(c.officer_incentive)} officer incentive`)}
+    </div>
+    ${alerts}
+    <div class="two">${profit}${cash}</div>
+    ${bankCard}
+    ${payout}
+    ${rep ? `<details class="card"><summary class="hd" style="cursor:pointer"><h2>Import report</h2><span class="muted small">what didn't add up when the workbook was imported</span></summary>
+      <div class="bd"><ul class="report">${rep}</ul></div></details>` : ""}
+  </div>`;
+};
+
+// ------------------------------------------------------------------ loans
+const LOAN_TABS = [["open", "Not yet paid"], ["overdue", "Overdue"], ["paid", "Paid"], ["all", "All"]];
+PAGES.loans = async function () {
+  const res = await call("loans");
+  if (res.noDb) { setTitle("Loans", ""); content().innerHTML = noDbHtml("Loans come from the coop records."); return; }
+  const all = res.loans;
+  const n = { open: all.filter(x => x.status !== "paid").length, overdue: all.filter(x => x.status === "overdue").length,
+    paid: all.filter(x => x.status === "paid").length, all: all.length };
+  const q = S.loanQ.trim().toLowerCase();
+  const rows = all.filter(x => (S.loanTab === "all" || (S.loanTab === "open" ? x.status !== "paid" : x.status === S.loanTab))
+    && (!S.loanKind || (S.loanKind === "member" ? x.membership.toLowerCase().startsWith("member") : !x.membership.toLowerCase().startsWith("member")))
+    && (!q || x.borrower.toLowerCase().includes(q)))
+    .sort((a, b) => S.loanTab === "paid" || S.loanTab === "all" ? b.released.localeCompare(a.released) : cents(b.behind) - cents(a.behind) || a.released.localeCompare(b.released));
+  const sum = k => rows.reduce((t, x) => t + cents(x[k]), 0);
+  setTitle("Loans", `${plural(all.length, "loan")} · term in months, paid monthly`);
+  content().innerHTML = `<div class="page">
+    <nav class="tabbar">${LOAN_TABS.map(([k, l]) => `<button class="tb ${S.loanTab === k ? "on" : ""}" data-act="loanTab" data-tab="${k}">${l}<span class="n">${n[k]}</span></button>`).join("")}</nav>
+    <div class="fbar" style="margin-bottom:12px"><div class="seg">${[["", "Everyone"], ["member", "Members"], ["non", "Non-members"]].map(([v, l]) =>
+      `<button class="${S.loanKind === v ? "on" : ""}" data-act="loanKind" data-v="${v}">${l}</button>`).join("")}</div>
+      <input class="f" id="loan-q" placeholder="Find a borrower…" value="${esc(S.loanQ)}" style="max-width:260px;margin-left:10px"></div>
+    <div class="card"><div class="lhd"><div class="lt"><h2>${LOAN_TABS.find(t => t[0] === S.loanTab)[1]}</h2>
+      <span class="lcount">${plural(rows.length, "loan")} · ${pesoC(sum("principal"))} released · ${pesoC(sum("balance"))} still owed</span></div></div>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Released</th><th>Borrower</th><th class="r">Principal</th><th class="r">Term</th>
+        <th class="r">Total</th><th class="r">Paid</th><th class="r">Balance</th><th>Status</th>${res.statementsReady ? "<th>Release in bank</th>" : ""}</tr></thead><tbody>
+      ${rows.map(x => `<tr class="click" data-act="openLoan" data-id="${x.id}">
+        <td>${d(x.released)}</td><td><b>${esc(x.borrower)}</b><div class="small muted">${esc(x.membership)}${x.row ? ` · Loans row ${x.row}` : ""}</div></td>
+        <td class="r num">${peso(x.principal)}</td><td class="r num">${x.term} mo</td><td class="r num">${peso(x.total)}</td>
+        <td class="r num">${peso(x.paid)}</td><td class="r num">${cents(x.balance) > 0 ? `<b>${peso(x.balance)}</b>` : '<span class="muted">–</span>'}</td>
+        <td>${loanPill(x)}${x.notes.length ? ' <span class="pill warn" title="' + esc(x.notes.join("\n")) + '">!</span>' : ""}</td>
+        ${res.statementsReady ? `<td>${x.releaseTxn ? bankPill(x.releaseBank) : '<span class="pill warn">No release row</span>'}</td>` : ""}</tr>`).join("")
+        || `<tr><td colspan="9" class="muted">No loans here.</td></tr>`}
+      </tbody></table></div></div>
+    ${res.unlinked.length ? `<div class="card"><div class="lhd"><div class="lt"><h2>Money released with no loan</h2>
+      <span class="lcount">${plural(res.unlinked.length, "entry", "entries")} · ${pesoC(res.unlinked.reduce((t, x) => t + cents(x.amount), 0))}</span></div></div>
+      <p class="ldesc">Loan releases in the entries that aren't tied to any loan. Often the loan was recorded under another name or amount.</p>
+      <div class="bd" style="padding-top:4px"><table class="t"><thead><tr><th>Date</th><th>Name</th><th class="r">Amount</th><th>Entry</th><th></th></tr></thead><tbody>
+      ${res.unlinked.map(x => `<tr><td>${d(x.date)}</td><td><b>${esc(x.member)}</b></td><td class="r num">${peso(x.amount)}</td>
+        <td><button class="lnk" data-act="findRow" data-q="${esc(x.id)}">${x.row ? `Trans row ${x.row}` : esc(x.id)}</button></td><td>${bankPill(x.bank)}</td></tr>`).join("")}
+      </tbody></table></div></div>` : ""}
+  </div>`;
+  const inp = $("#loan-q");
+  inp.addEventListener("input", () => { clearTimeout(S.loanTimer); S.loanTimer = setTimeout(() => { S.loanQ = inp.value; PAGES.loans().then(() => { const i = $("#loan-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }); }, 250); });
+};
+
+async function openLoan(id) {
+  const x = await call("loan", Number(id));
+  closeDrawer();
+  const sched = Array.from({ length: x.term }, (_, k) => {
+    const due = addMonths(x.released, k + 1);
+    const cum = Math.min(cents(x.instalment) * (k + 1), cents(x.total));
+    return `<tr><td>${k + 1}</td><td>${d(due)}</td><td class="r num">${peso(x.instalment)}</td><td class="r num">${pesoC(cum)}</td>
+      <td>${cents(x.paid) >= cum ? '<span class="pill good">covered</span>' : due <= new Date().toISOString().slice(0, 10) ? '<span class="pill bad">not covered</span>' : '<span class="muted small">upcoming</span>'}</td></tr>`;
+  }).join("");
+  const pays = x.paymentList.map(p => `<tr><td>${p.seq}</td><td>${p.date ? d(p.date) : '<span class="muted">no date</span>'}</td>
+      <td class="r num">${peso(p.amount)}</td><td>${p.txn ? `<button class="lnk" data-act="findRow" data-q="${esc(p.txn)}">${esc(p.txn)}</button>` : ""}</td><td>${bankPill(p.bank)}</td></tr>`).join("")
+    || `<tr><td colspan="5" class="muted">No payments yet.</td></tr>`;
+  document.body.insertAdjacentHTML("beforeend", `<div id="shade"></div><div id="drawer">
+    <div class="dh"><h3>${esc(x.borrower)} · ${peso(x.principal)} loan</h3>
+      <div>${loanPill(x)} <span class="muted small">${esc(x.membership)} · released ${d(x.released)}${x.row ? ` · Loans row ${x.row}` : ""}</span></div></div>
+    <div class="db" style="padding:16px 22px">
+      <table class="kv">
+        <tr><td>Principal</td><td class="amt num">${peso(x.principal)}</td></tr>
+        <tr><td>Interest (${Number(x.rate).toLocaleString()}% × ${x.term} month${x.term === 1 ? "" : "s"})</td><td class="amt num">${peso(x.interest)}</td></tr>
+        ${cents(x.charge) ? `<tr><td>Transfer charge</td><td class="amt num">${peso(x.charge)}</td></tr>` : ""}
+        <tr class="total"><td>Total to pay</td><td class="amt num">${peso(x.total)}</td></tr>
+        <tr><td>Paid so far</td><td class="amt num">${peso(x.paid)}</td></tr>
+        <tr class="total"><td>Balance</td><td class="amt num">${peso(x.balance)}</td></tr>
+        ${cents(x.behind) ? `<tr><td><b style="color:var(--bad)">Behind</b><div class="small muted">due by today but not paid</div></td><td class="amt num"><b style="color:var(--bad)">${peso(x.behind)}</b></td></tr>` : ""}
+      </table>
+      ${x.notes.length ? `<div class="gap after" style="margin-top:12px"><div class="txt">${x.notes.map(esc).join("<br>")}</div></div>` : ""}
+      <h3 style="font-size:14px;margin:18px 0 6px">Schedule · ${peso(x.instalment)} a month</h3>
+      <table class="t"><thead><tr><th>#</th><th>Due</th><th class="r">Instalment</th><th class="r">Due so far</th><th></th></tr></thead><tbody>${sched}</tbody></table>
+      <h3 style="font-size:14px;margin:18px 0 6px">Payments</h3>
+      <table class="t"><thead><tr><th>#</th><th>Date</th><th class="r">Amount</th><th>Entry</th><th>Bank</th></tr></thead><tbody>${pays}</tbody></table>
+      <h3 style="font-size:14px;margin:18px 0 6px">Release</h3>
+      <p class="small" style="margin:0">${x.releaseTxn ? `Logged as <button class="lnk" data-act="findRow" data-q="${esc(x.releaseTxn)}">${esc(x.releaseTxn)}</button> ${bankPill(x.releaseBank)}`
+        : "No release entry was found for this loan. It may have been logged under another name or amount."}</p>
+    </div>
+    <div class="df"><div class="btns" style="justify-content:flex-end">
+      ${x.memberId ? `<button class="btn" data-act="goMemberId" data-id="${x.memberId}">Borrower's page</button>` : ""}
+      <button class="btn primary" data-act="closeDrawer">Close</button></div></div></div>`);
+  $("#shade").addEventListener("click", closeDrawer);
+}
+
+// ------------------------------------------------------------------ members (coop records + bank names)
+const MEM_TABS = [["list", "Members"], ["names", "Bank names"]];
+const memTabs = () => `<nav class="tabbar">${MEM_TABS.map(([k, l]) => `<button class="tb ${S.memTab === k ? "on" : ""}" data-act="memTab" data-tab="${k}">${l}</button>`).join("")}</nav>`;
 PAGES.members = async function () {
+  if (S.memTab === "names") return bankNamesPage();
+  const res = await call("coop_members");
+  if (res.noDb) return reconMembersPage();
+  setTitle("Members", `${res.year} · shares, savings, loans and entries`);
+  const ms = res.members;
+  const mem = ms.filter(m => m.kind === "member"), non = ms.filter(m => m.kind !== "member");
+  if (!S.memberId || !ms.some(m => m.id === S.memberId)) S.memberId = (mem[0] || non[0] || {}).id || null;
+  const row = m => `<tr class="click ${m.id === S.memberId ? "sel" : ""}" data-act="memberId" data-id="${m.id}">
+      <td><b>${esc(m.name)}</b>${m.officer ? ' <span class="pill info">officer</span>' : ""}
+        <div class="small muted">${m.kind === "member" ? `${shareTxt(m.shares)} · ${peso(m.savings)}` : plural(m.loans, "loan")}${m.bankNames.length ? " · " + m.bankNames.map(esc).join(", ") : ""}</div></td>
+      <td class="r">${m.overdue ? `<span class="pill bad">${peso(m.owed)}</span>` : cents(m.owed) ? `<span class="pill warn">${peso(m.owed)}</span>` : ""}</td></tr>`;
+  content().innerHTML = `<div class="page">${memTabs()}<div class="split">
+    <div class="card"><div class="scroll"><table class="t"><thead><tr><th>Member</th><th class="r">Owes</th></tr></thead><tbody>
+      ${mem.map(row).join("")}
+      ${non.length ? `<tr class="grp"><td colspan="2">Non-member borrowers</td></tr>${non.map(row).join("")}` : ""}
+      ${res.unassigned.length ? `<tr class="grp"><td colspan="2">Names in entries that aren't clearly one person</td></tr>
+        ${res.unassigned.map(n => `<tr><td colspan="2"><button class="lnk" data-act="findRow" data-q="${esc(n)}">${esc(n)}</button></td></tr>`).join("")}` : ""}
+    </tbody></table></div></div>
+    <div class="card" id="member-detail"><div class="loading">Loading…</div></div></div></div>`;
+  if (S.memberId) renderCoopMember(S.memberId);
+};
+
+async function renderCoopMember(id) {
+  const m = await call("coop_member", Number(id));
+  const el = $("#member-detail");
+  if (!el) return;
+  const sm = m.summary;
+  const diff = cents(m.saved) - cents(m.logged);
+  const months = ["Initial", ...MONTHS];
+  const grid = m.kind === "member" ? `<h3 style="font-size:14px;margin:18px 0 6px">Savings ${m.year}</h3>
+    <div class="scroll-x"><table class="t mgrid"><thead><tr>${months.map(x => `<th class="r">${x}</th>`).join("")}<th class="r">Total</th></tr></thead>
+      <tbody><tr>${months.map((_, i) => `<td class="r num">${m.months[String(i)] ? peso(m.months[String(i)]).replace("₱", "") : '<span class="muted">–</span>'}</td>`).join("")}
+      <td class="r num"><b>${peso(m.saved)}</b></td></tr></tbody></table></div>
+    <p class="small muted" style="margin:6px 0 0">Savings entries logged: ${peso(m.logged)}${diff ? ` · <b style="color:var(--warn)">${pesoC(Math.abs(diff))} ${diff > 0 ? "more credited than logged" : "more logged than credited"}</b>` : " · they agree"}.</p>` : "";
+  const loans = m.loans.length ? `<h3 style="font-size:14px;margin:18px 0 6px">Loans</h3><table class="t"><thead><tr><th>Released</th><th class="r">Principal</th>
+      <th class="r">Total</th><th class="r">Paid</th><th class="r">Balance</th><th></th></tr></thead><tbody>
+      ${m.loans.map(x => `<tr class="click" data-act="openLoan" data-id="${x.id}"><td>${d(x.released)}</td><td class="r num">${peso(x.principal)}</td>
+        <td class="r num">${peso(x.total)}</td><td class="r num">${peso(x.paid)}</td><td class="r num">${money0(x.balance)}</td><td>${loanPill(x)}</td></tr>`).join("")}</tbody></table>` : "";
+  const tiles = sm ? `<div class="tiles four small-tiles">
+      <div class="card tile"><div class="k">Savings</div><div class="v num">${peso(sm.savings)}</div><div class="d">${shareTxt(m.shares)}</div></div>
+      <div class="card tile"><div class="k">Profit share</div><div class="v num">${peso(sm.profit_share)}</div><div class="d">${cents(sm.incentive) ? `+ ${peso(sm.incentive)} officer incentive` : "&nbsp;"}</div></div>
+      <div class="card tile"><div class="k">Loan deductions</div><div class="v num">${money0(sm.loan_deductions)}</div><div class="d">unpaid loan balances</div></div>
+      <div class="card tile"><div class="k">Final</div><div class="v num">${peso(sm.final)}</div><div class="d">if the year closed today</div></div></div>` : "";
+  el.innerHTML = `<div class="hd" style="padding-bottom:6px"><h2>${esc(m.name)}</h2>
+      <span class="pill ${m.kind === "member" ? "good" : ""}">${m.kind === "member" ? "Member" : "Non-member"}</span>${m.officer ? ' <span class="pill info">Officer</span>' : ""}</div>
+    <div class="bd" style="padding-top:6px">
+      ${m.note ? `<p class="small muted" style="margin:0 0 10px">${esc(m.note)}</p>` : ""}
+      ${tiles}${grid}${loans}
+      <h3 style="font-size:14px;margin:18px 0 6px">Names on bank transfers</h3>
+      <p class="small" style="margin:0">${m.bankNames.length ? m.bankNames.map(esc).join(", ") : '<span class="muted">None yet.</span>'}
+        <button class="lnk" data-act="goNames">Set on the Bank names tab</button></p>
+      <h3 style="font-size:14px;margin:18px 0 6px">Entries · ${plural(m.entries.length, "entry", "entries")}</h3></div>
+    <div class="list">${m.entries.map(x => m.statementsReady && x.ref ? rowHtml(x) : plainEntry(x)).join("") || '<div class="empty">No entries.</div>'}</div>`;
+}
+function plainEntry(x) {
+  return `<div class="ri"><div class="ri-date">${x.date ? d(x.date) : esc(x.dateRaw || "")}</div><div class="ri-main">
+    <div class="ri-title"><span class="dir ${x.dir}">${x.dir.toUpperCase()}</span><span class="t">${esc(x.what)}</span></div>
+    <div class="ri-sub">${x.admin ? "Logged by " + esc(x.admin) : ""}${x.sheetNote ? " · “" + esc(x.sheetNote) + "”" : ""}</div></div>
+    <div class="ri-amt num">${peso(x.amount)}</div><div class="ri-acts"></div></div>`;
+}
+
+// before the coop records exist: members as they appear in the entries
+async function reconMembersPage() {
   const res = await call("members");
   if (res.notReady) return notReady();
-  setTitle("Members", "Each member's sheet entries and whether the bank shows them");
+  setTitle("Members", "Each member's entries and whether the bank shows them");
   const ms = res.members;
   if (!S.member && ms.length) S.member = ms[0].member;
   const rows = ms.map(m => `<tr class="click ${m.member === S.member ? "sel" : ""}" data-act="member" data-member="${esc(m.member)}">
       <td><b>${esc(m.member)}</b>${m.bankNames ? `<div class="small muted">${esc(m.bankNames)}</div>` : ""}</td>
       <td class="r num">${m.found}/${m.rows}</td>
       <td class="r">${m.open ? `<span class="pill warn">${m.open} · ${peso(m.openAmount)}</span>` : `<span class="pill good">✓</span>`}</td></tr>`).join("");
-  content().innerHTML = `<div class="page"><div class="split">
-    <div class="card"><div class="scroll"><table class="t"><thead><tr><th>Member</th><th class="r">Found</th><th class="r">Not in bank</th></tr></thead>
+  content().innerHTML = `<div class="page">${memTabs()}
+    <div class="gap after" style="margin-bottom:14px"><div class="txt">Import the workbook into the coop records to see shares, savings, loans and payouts here.</div>
+      <button class="btn sm" data-act="importWb">Import…</button></div>
+    <div class="split"><div class="card"><div class="scroll"><table class="t"><thead><tr><th>Member</th><th class="r">Found</th><th class="r">Not in bank</th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>
     <div class="card" id="member-detail"><div class="loading">Loading…</div></div></div></div>`;
   if (S.member) renderMember(S.member);
-};
+}
 async function renderMember(name) {
   const res = await call("member_rows", name);
   const el = $("#member-detail");
@@ -757,122 +1070,10 @@ async function renderMember(name) {
     <div class="list scroll">${res.items.map(x => rowHtml(x)).join("")}</div>`;
 }
 
-// ------------------------------------------------------------------ cross-checks (Savings & Loans sheets)
-const BANK_PILL = { "in bank": ["good", "In bank"], "not in bank": ["warn", "Not in bank"], "partly in bank": ["warn", "Partly in bank"],
-  "no statement": ["", "No statement"], "set aside": ["", "Set aside"] };
-const bankPill = st => st ? `<span class="pill ${BANK_PILL[st]?.[0] || ""}">${esc(BANK_PILL[st]?.[1] || st)}</span>` : "";
-const money0 = v => cents(v) ? peso(v) : '<span class="muted">–</span>';
-const diffCell = v => cents(v) ? `<b style="color:var(--warn)">${peso(v, true)}</b>` : '<span class="pill good">✓</span>';
-
-PAGES.checks = async function () {
-  const res = await call("crosschecks");
-  if (res.notReady) return notReady();
-  setTitle("Cross-checks", "Trans compared with the workbook's own Savings and Loans sheets");
-  const tab = S.checksTab || "savings";
-  const tabs = [["savings", "Savings sheet"], ["loans", "Loans sheet"], ["payments", "Loan payments"]];
-  let body = "";
-  if (tab === "savings") body = savingsHtml(res.savings);
-  else if (tab === "loans") body = loansHtml(res.loans);
-  else body = paymentsHtml(res.loans);
-  content().innerHTML = `<div class="page">
-    <p class="explain">Because the account also holds the account holder's personal money, the bank alone can't show what the paluwagan
-      <i>should</i> have. The workbook keeps two more records: the <b>Savings</b> sheet (what each member is credited with) and the
-      <b>Loans</b> sheet (every loan released and what's been paid back). Here each is compared with the Trans log, and each Trans entry
-      is followed through to the bank. The workbook is only read, never changed.</p>
-    <nav class="tabbar">${tabs.map(t => `<button class="tb ${t[0] === tab ? "on" : ""}" data-act="checksTab" data-tab="${t[0]}">${t[1]}</button>`).join("")}</nav>
-    ${body}</div>`;
-};
-
-function savingsHtml(sv) {
-  if (!sv) return `<div class="card"><div class="empty">The workbook has no Savings sheet.</div></div>`;
-  const t = sv.totals;
-  const rows = sv.members.map(x => `<tr>
-      <td><b>${esc(x.member)}</b><div class="small muted">Savings row ${x.row} · ${x.months_credited} month(s) credited${x.credited_to ? ", up to " + esc(x.credited_to) : ""}${x.trans_names.length && x.trans_names.join() !== x.member ? " · in Trans as " + x.trans_names.map(esc).join(", ") : ""}</div></td>
-      <td class="r num">${peso(x.credited)}</td><td class="r num">${peso(x.logged)}</td><td class="r num">${diffCell(x.diff)}</td>
-      <td class="r num">${money0(x.in_bank)}</td><td class="r num">${cents(x.not_in_bank) ? `<span style="color:var(--warn)">${peso(x.not_in_bank)}</span>` : '<span class="muted">–</span>'}</td>
-      <td class="r num">${money0(x.no_statement)}</td>
-      <td class="r">${x.trans_names.length ? `<button class="btn sm" data-act="goMember" data-member="${esc(x.trans_names[0])}">Entries</button>` : ""}</td></tr>`).join("");
-  const extra = sv.not_on_savings_sheet.map(x => `<tr><td><b>${esc(x.member)}</b><div class="small muted">no clear match on the Savings sheet</div></td>
-      <td class="r muted">–</td><td class="r num">${peso(x.logged)}</td><td></td><td class="r num">${money0(x.in_bank)}</td>
-      <td class="r num">${money0(x.not_in_bank)}</td><td class="r num">${money0(x.no_statement)}</td>
-      <td class="r"><button class="btn sm" data-act="goMember" data-member="${esc(x.member)}">Entries</button></td></tr>`).join("");
-  return `<div class="tiles">
-      <div class="card tile"><div class="k">Credited on the Savings sheet</div><div class="v num">${peso(t.credited)}</div>
-        <div class="d">Logged as Savings in Trans: ${peso(t.logged)}. ${cents(t.credited) !== cents(t.logged) ? `<b>${pesoC(Math.abs(cents(t.credited) - cents(t.logged)))} ${cents(t.credited) > cents(t.logged) ? "more credited than logged" : "more logged than credited"}</b>.` : "They agree."}</div></div>
-      <div class="card tile"><div class="k">Logged savings found in the bank</div><div class="v num">${peso(t.in_bank)}</div>
-        <div class="d">${peso(t.not_in_bank)} not in the bank · ${peso(t.no_statement)} on dates with no statement${cents(t.set_aside) ? ` · ${peso(t.set_aside)} set aside` : ""}</div></div>
-    </div>
-    <div class="card"><div class="bd" style="padding-top:8px"><table class="t"><thead><tr><th>Member</th><th class="r">Credited (Savings)</th>
-      <th class="r">Logged (Trans)</th><th class="r">Credited − logged</th><th class="r">In bank</th><th class="r">Not in bank</th><th class="r">No statement</th><th></th></tr></thead>
-      <tbody>${rows}${extra}</tbody></table>
-      <p class="small muted" style="margin:10px 0 0"><b>Credited − logged</b> above zero means the member is credited with savings that no Trans entry shows
-        being paid. Below zero means more was logged than credited, which can be an advance or a payment logged as Savings by mistake.
-        <b>Not in bank</b> is logged savings the bank statements don't show, which may be cash an admin kept or never deposited.</p></div></div>`;
-}
-
-function loansHtml(lo) {
-  if (!lo) return `<div class="card"><div class="empty">The workbook has no Loans sheet.</div></div>`;
-  const t = lo.totals;
-  const odd = lo.loans.filter(x => !x.trans || x.note || x.bank !== "in bank");
-  const S2 = S.loansAll ? lo.loans : odd;
-  const rows = S2.map(x => `<tr>
-      <td>${x.released ? d(x.released) : "?"}</td>
-      <td><b>${esc(x.name)}</b><div class="small muted">Loans row ${x.row}${x.membership ? " · " + esc(x.membership) : ""}${x.status ? " · " + esc(x.status) : ""}</div></td>
-      <td class="r num">${peso(x.principal)}</td>
-      <td>${x.trans ? `<button class="lnk" data-act="findRow" data-q="R${x.trans_rows[0]}">Trans row ${x.trans_rows.join(" + ")}</button>` : '<span class="pill warn">Not in Trans</span>'}</td>
-      <td>${x.trans ? bankPill(x.bank) : ""}</td>
-      <td class="wrap small">${esc(x.note)}</td></tr>`).join("");
-  const unl = lo.releases_not_on_loans_sheet.map(x => `<tr><td>${d(x.date)}</td><td><b>${esc(x.member)}</b></td>
-      <td class="r num">${peso(x.amount)}</td><td><button class="lnk" data-act="findRow" data-q="R${x.row}">Trans row ${x.row}</button></td><td>${bankPill(x.bank)}</td><td></td></tr>`).join("");
-  return `<div class="tiles">
-      <div class="card tile"><div class="k">Loans on the Loans sheet</div><div class="v num">${t.loans}</div>
-        <div class="d">${peso(t.principal)} released. ${t.found} found in Trans, ${t.found_in_bank} of them in the bank.</div></div>
-      <div class="card tile"><div class="k">Loans not found in Trans</div><div class="v num">${t.not_logged}</div>
-        <div class="d">${peso(t.not_logged_amount)}. Many have a likely explanation in the notes below (different name or amount).</div></div>
-      <div class="card tile"><div class="k">Trans releases with no loan</div><div class="v num">${lo.releases_not_on_loans_sheet.length}</div>
-        <div class="d">${peso(t.unlinked_amount)} paid out in Trans with no matching loan on the Loans sheet.</div></div>
-    </div>
-    <div class="card"><div class="lhd"><div class="lt"><h2>${S.loansAll ? "All loans" : "Loans that need a look"}</h2>
-      <span class="lcount">${plural(S2.length, "loan")}</span></div>
-      <label class="toggle" style="margin:0"><input type="checkbox" data-act="loansAll" ${S.loansAll ? "checked" : ""}>Show all loans</label></div>
-      <div class="bd" style="padding-top:8px"><table class="t"><thead><tr><th>Released</th><th>Borrower</th><th class="r">Principal</th><th>In Trans</th><th>Bank</th><th>Note</th></tr></thead>
-      <tbody>${rows || '<tr><td colspan="6" class="muted">Every loan lines up.</td></tr>'}</tbody></table></div></div>
-    <div class="card"><div class="lhd"><div class="lt"><h2>Releases in Trans with no loan on the Loans sheet</h2></div></div>
-      <div class="bd" style="padding-top:8px"><table class="t"><thead><tr><th>Date</th><th>Member</th><th class="r">Amount</th><th>Trans</th><th>Bank</th><th></th></tr></thead>
-      <tbody>${unl || '<tr><td colspan="6" class="muted">None.</td></tr>'}</tbody></table></div></div>`;
-}
-
-function paymentsHtml(lo) {
-  if (!lo) return `<div class="card"><div class="empty">The workbook has no Loans sheet.</div></div>`;
-  const t = lo.totals;
-  const rows = lo.payments.map(x => `<tr>
-      <td><b>${esc(x.borrower)}</b><div class="small muted">${plural(x.loans, "loan")} · ${peso(x.released)} released · balance ${peso(x.balance)}</div></td>
-      <td class="r num">${peso(x.paid_per_loans)}</td><td class="r num">${money0(x.logged)}</td><td class="r num">${diffCell(x.diff)}</td>
-      <td class="r num">${money0(x.in_bank)}</td><td class="r num">${money0(x.not_in_bank)}</td><td class="r num">${money0(x.no_statement)}</td>
-      <td class="r">${x.trans_names.length ? `<button class="btn sm" data-act="goMember" data-member="${esc(x.trans_names[0])}">Entries</button>` : ""}</td></tr>`).join("");
-  const extra = lo.payments_not_on_loans_sheet.map(x => `<tr><td><b>${esc(x.member)}</b><div class="small muted">no clear borrower on the Loans sheet</div></td>
-      <td class="r muted">–</td><td class="r num">${peso(x.logged)}</td><td></td><td class="r num">${money0(x.in_bank)}</td>
-      <td class="r num">${money0(x.not_in_bank)}</td><td class="r num">${money0(x.no_statement)}</td>
-      <td class="r"><button class="btn sm" data-act="goMember" data-member="${esc(x.member)}">Entries</button></td></tr>`).join("");
-  return `<div class="tiles">
-      <div class="card tile"><div class="k">Paid back, per the Loans sheet</div><div class="v num">${peso(t.paid_per_loans)}</div>
-        <div class="d">Logged as Loan Payments in Trans: ${peso(t.payments_logged)}, of which ${peso(t.payments_in_bank)} is found in the bank.</div></div>
-      <div class="card tile"><div class="k">Still owed, per the Loans sheet</div><div class="v num">${peso(t.balance)}</div>
-        <div class="d">The total of the Balance column.</div></div>
-    </div>
-    <div class="card"><div class="bd" style="padding-top:8px"><table class="t"><thead><tr><th>Borrower (Loans sheet)</th><th class="r">Paid (Loans)</th>
-      <th class="r">Logged (Trans)</th><th class="r">Loans − Trans</th><th class="r">In bank</th><th class="r">Not in bank</th><th class="r">No statement</th><th></th></tr></thead>
-      <tbody>${rows}${extra}</tbody></table>
-      <p class="small muted" style="margin:10px 0 0">Names are matched between the sheets as they're written. "Liza friend" is not "Liza", but
-        "Ate Nena" is "Nena". When a Trans name could be more than one borrower, it's listed at the bottom instead of being guessed.
-        A large <b>Loans − Trans</b> often just means the payments were logged under a different spelling.</p></div></div>`;
-}
-
-// ------------------------------------------------------------------ bank names
-PAGES.names = async function () {
+async function bankNamesPage() {
   const res = await call("names");
-  if (res.notReady) return notReady();
-  setTitle("Bank names", "Who is behind each name on a bank transfer");
+  if (res.notReady) { setTitle("Members", ""); content().innerHTML = `<div class="page">${memTabs()}<div class="card"><div class="empty">Add the BPI statements first: the names come from them.</div></div></div>`; return; }
+  setTitle("Members", "Who is behind each name on a bank transfer");
   const opts = res.members.map(m => `<option value="${esc(m)}">`).join("");
   const rows = res.names.map((n, i) => `<tr>
       <td><b>${esc(n.name)}</b><div class="small muted">${n.in ? plural(n.in, "transfer") + " in" : ""}${n.in && n.out ? " · " : ""}${n.out ? plural(n.out, "transfer") + " out" : ""} · last ${d(n.last)}</div></td>
@@ -881,17 +1082,38 @@ PAGES.names = async function () {
       <td>${n.source === "you" ? '<span class="pill good">set by you</span>' : n.source === "learned" ? '<span class="pill info">guessed by the app</span>' : ""}</td>
       <td class="r"><button class="btn sm" data-act="saveAlias" data-i="${i}">Save</button></td>
       <td><label class="toggle" style="margin:0"><input type="checkbox" data-act="holderToggle" data-name="${esc(n.name)}" ${n.holder ? "checked" : ""}>Account holder</label></td></tr>`).join("");
-  content().innerHTML = `<div class="page">
+  content().innerHTML = `<div class="page">${memTabs()}
     <p class="explain">BPI shows the sender's or receiver's name on some transfers, for example <i>FROM: JUAN D DELA CRUZ</i>.
       Telling the app which member each name belongs to helps it match more payments on its own.
       Names marked <span class="pill info">guessed by the app</span> were learned from earlier matches. You can correct them.</p>
     <p class="explain">Tick <b>Account holder</b> for the names that are the account holder themself (their own other accounts).
-      Transfers under those names that don't match a sheet entry count as the holder's own money, not paluwagan money.
-      Transfers that do match a sheet entry stay matched, because the holder may also be depositing members' cash.</p>
+      Transfers under those names that don't match an entry count as the holder's own money, not coop money.
+      Transfers that do match an entry stay matched, because the holder may also be depositing members' cash.</p>
     <datalist id="member-list">${opts}</datalist>
     <div class="card"><table class="t"><thead><tr><th>Name on the bank transfer</th><th class="r">Total</th><th>Member</th><th></th><th></th><th></th></tr></thead>
       <tbody>${rows || `<tr><td colspan="6" class="muted">No names found on the statements.</td></tr>`}</tbody></table></div></div>`;
-};
+}
+
+// ------------------------------------------------------------------ import (workbook -> coop records)
+async function importFlow() {
+  const r = await call("import_preview");
+  const c = r.counts;
+  modal({
+    title: `Import ${esc(r.workbook)} into the coop records?`, ok: r.replaces ? "Import again" : "Import",
+    body: `<p style="margin:0 0 10px">${plural(c.members, "member")}, ${plural(c.non_members, "non-member borrower")}, ${plural(c.transactions, "entry", "entries")},
+        ${plural(c.loans, "loan")} with ${plural(c.payments, "payment")}, savings for ${r.year}. The workbook itself isn't changed.</p>
+      ${r.replaces ? `<div class="gap missing" style="margin-bottom:10px"><div class="txt">This replaces the current coop records. They're saved as a backup first, so you can restore them on the Files page.</div></div>` : ""}
+      <ul class="report">${r.report.map(x => `<li><span class="pill ${x.level === "good" ? "good" : x.level === "warn" ? "warn" : ""}">${x.level === "good" ? "✓" : x.level === "warn" ? "!" : "i"}</span>
+        <b>${esc(x.title)}</b>${x.detail ? `<div class="small muted">${esc(x.detail)}</div>` : ""}</li>`).join("")}</ul>`,
+    onOk: async () => {
+      const res = await call("import_run");
+      toast(res.backup ? `Imported. The previous records are in ${res.backup}.` : "Imported. The coop records are ready.", "good");
+      await refreshBadges();
+      go("coop");
+    },
+  });
+  $("#modal").classList.add("wide");
+}
 
 // ------------------------------------------------------------------ search
 PAGES.search = async function () {
@@ -915,8 +1137,8 @@ function leaveSearch() {
   clearTimeout(qTimer);
   if (S.page !== "search") return;
   if (S.searchPinned || hasFilters()) return go("search", { q: "" });   // stay: show what the filters find
-  const back = S.beforeSearch || { page: "summary" };
-  go(back.page, { reviewTab: back.reviewTab || S.reviewTab, doneTab: back.doneTab || S.doneTab });
+  const back = S.beforeSearch || { page: home() };
+  go(back.page, { matchTab: back.matchTab || S.matchTab });
 }
 function runSearch(v) {
   clearTimeout(qTimer);
@@ -939,8 +1161,17 @@ PAGES.help = async function () {
   setTitle("How it works", "");
   content().innerHTML = `<div class="page"><div class="card"><div class="bd" style="line-height:1.65;max-width:820px">
     <h2 style="font-size:17px">What the app does</h2>
-    <p>The admins log every paluwagan payment in the <b>Trans</b> sheet. BPI's statements show what really went through the account.
-      The app lines the two up and shows you whatever doesn't match.</p>
+    <p>Tugma keeps the coop's records (members, shares, savings, loans and every deposit and withdrawal) and checks them against BPI's statements.</p>
+    <ul class="help-list">
+      <li><b>Coop summary</b>: savings, loan profit, the officer incentive, share per head, cash on hand and each member's payout if the year closed today.</li>
+      <li><b>Loans</b>: every loan with its schedule (term in months, paid monthly, 5% interest a month), what's been paid and what's overdue.</li>
+      <li><b>Members</b>: each member's savings by month, loans, profit share and entries, and the names their transfers come from.</li>
+      <li><b>Bank matching</b>: every entry lined up with the bank statements, with whatever doesn't match.</li>
+    </ul>
+    <h3 style="font-size:15px">Moving off the spreadsheet</h3>
+    <p>On the <b>Files</b> page, <b>Import the workbook</b> copies the Trans, Savings and Loans sheets into the app (the Bank Accounts and Final sheets are never read).
+      A report shows anything that doesn't add up first. Share per head is worked out from the members' shares and the number of officers,
+      not typed-in numbers. Until entering new records in the app is added, import again whenever the workbook changes.</p>
     <h3 style="font-size:15px">How it matches</h3>
     <ol class="help-list">
       <li><b>Your own matches</b> always come first.</li>
@@ -963,8 +1194,8 @@ PAGES.help = async function () {
     <p>At the bottom of the <b>Files</b> page you can <b>clear your decisions</b> (keep the files) or <b>start over completely</b>.
       Each time, the current state is saved as a backup that you can restore later, so you can do this as often as you like.</p>
     <h3 style="font-size:15px">Your files</h3>
-    <p>The app works on copies kept in its workspace folder and never changes your workbook or PDFs. Your matches, notes and settings are saved in
-      <code>recon_state.json</code> in the same folder.</p>
+    <p>The app works on copies kept in its workspace folder and never changes your workbook or PDFs. The coop records are in <code>tugma.db</code>,
+      and your matches, notes and settings in <code>recon_state.json</code>, in the same folder.</p>
   </div></div></div>`;
 };
 
@@ -1159,21 +1390,34 @@ const ACTS = {
       What's here now is saved as a new backup first, so you can undo this too.</p>`,
     onOk: async () => { await call("restore_backup", el.dataset.name); toast("Restored.", "good"); afterChange(); },
   }),
-  toSummary: () => go("summary"),
-  toReview: () => go("review"),
+  toSummary: () => go(home()),
+  toReview: () => go("matching", { matchTab: S.lastReview || "suggestions" }),
   goFiles: () => go("files"),
+  goMatching: () => go("matching", { matchTab: "overview" }),
   openList: el => {
     const t = el.dataset.target;
     if (!t) return;
     if (t === "files") return go("files");
-    if (["suggestions", "check", "bank", "sheet", "passthrough"].includes(t)) return go("review", { reviewTab: t });
-    return go("done", { doneTab: t });
+    return go("matching", { matchTab: t });
   },
-  tab: el => go(el.dataset.key === "reviewTab" ? "review" : "done", { [el.dataset.key]: el.dataset.tab }),
+  tab: el => go("matching", { matchTab: el.dataset.tab }),
+  matchGroup: el => go("matching", { matchTab: { overview: "overview", review: S.lastReview || "suggestions", done: S.lastDone || "matched" }[el.dataset.g] }),
+  goLoans: el => go("loans", { loanTab: el.dataset.tab || "open" }),
+  loanTab: el => go("loans", { loanTab: el.dataset.tab }),
+  loanKind: el => go("loans", { loanKind: el.dataset.v }),
+  openLoan: el => openLoan(el.dataset.id),
+  memTab: el => go("members", { memTab: el.dataset.tab }),
+  memberId: el => {
+    S.memberId = Number(el.dataset.id);
+    document.querySelectorAll("tr[data-act=memberId]").forEach(r => r.classList.toggle("sel", r === el));
+    renderCoopMember(S.memberId);
+  },
+  goMemberId: el => { closeDrawer(); go("members", { memTab: "list", memberId: Number(el.dataset.id) }); },
+  importWb: () => importFlow(),
   match: el => openMatch(el.dataset.id),
   setAside: el => setAside(el.dataset.id),
   personal: el => markPersonal(el.dataset.id),
-  goNames: () => go("names"),
+  goNames: () => go("members", { memTab: "names" }),
   merchantToggle: async el => {
     const on = el.checked;
     await call("set_merchant_personal", on);
@@ -1186,9 +1430,6 @@ const ACTS = {
     toast(on ? `${el.dataset.name} is now treated as the account holder.` : `${el.dataset.name} is no longer treated as the account holder.`, "good");
     afterChange();
   },
-  checksTab: el => go("checks", { checksTab: el.dataset.tab }),
-  loansAll: el => { S.loansAll = el.checked; go("checks"); },
-  goMember: el => go("members", { member: el.dataset.member }),
   findRow: el => { $("#q").value = el.dataset.q; go("search", { q: el.dataset.q, pinned: true }); },
   note: el => editNote(el.dataset.id),
   undo: async el => { const r = await call("undo", el.dataset.id); if (r && r.error) return; toast("Undone."); afterChange(); },
@@ -1319,7 +1560,8 @@ window.app = {
 // ------------------------------------------------------------------ start
 async function start() {
   await refreshBadges();
-  go(S.files && S.files.ready && !S.files.periods.some(p => p.status === "missing") ? "summary" : "files");
+  const f = S.files;
+  go(f && f.coop && f.coop.db ? "coop" : f && f.ready && !f.periods.some(p => p.status === "missing") ? "matching" : "files");
 }
 if (window.pywebview && window.pywebview.api) start();
 else window.addEventListener("pywebviewready", start);

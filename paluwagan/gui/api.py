@@ -16,8 +16,9 @@ from pathlib import Path
 from ..bank import BankTxn
 from ..coverage import parse_unavailable, periods, unavailable_reason
 from ..evidence import Explainer
-from ..ledger import LedgerEntry, load_ledger
-from ..crosscheck import run_checks
+from ..coop import coop_summary, loan_views, member_statement
+from ..crosscheck import same_person
+from ..ledger import LedgerEntry
 from .. import desktop
 from ..desktop import copy_text, open_path
 from ..recon import (BANK_ONLY_KINDS, MERCHANT_PERSONAL, Match, fund_position, gap_breakdown, holder_summary,
@@ -138,6 +139,7 @@ class Api:
         self._lmap = {l.id: l for l in r.ledger_all}
         self._scope_ids = {l.id for l in r.ledger_scope}
         self._unav = parse_unavailable(self._ws.state.unavailable)
+        self._label = self._ws.ledger_label()
         self._ex = Explainer(r)
         self._ev = {}
         return r
@@ -225,7 +227,7 @@ class Api:
             "reason": self._r.ignored_ledger.get(l.id, "") or (
                 unavailable_reason(l.date, self._unav) if st == "unavailable" else ""),
             "ref": {"sheet": self._ws.sheet, "row": l.row, "checked": l.checked,
-                    "text": f"{self._ws.workbook_path().name}, sheet {self._ws.sheet}, row {l.row} (cells A{l.row}:J{l.row}): "
+                    "text": f"{self._label}, {self._ws.sheet} row {l.row} (cells A{l.row}:J{l.row}): "
                             f"{l.date_raw or iso(l.date)} · {l.type} · {l.member} · "
                             f"{'deposit' if l.direction == 'in' else 'withdrawal'} {money(l.amount)}"
                             f"{' · logged by ' + l.admin if l.admin else ''}"
@@ -252,14 +254,19 @@ class Api:
         wb = None
         rows = []
         if has_wb:
-            p = self._ws.workbook_path()
+            name = "?"
             try:
-                rows = load_ledger(p, self._ws.sheet)
+                name = self._ws.ledger_label()
+                rows = self._ws.load_ledger()
                 dated = [l.date for l in rows if l.date]
-                wb = {"name": p.name, "rows": len(rows),
+                wb = {"name": name, "rows": len(rows), "db": self._ws.uses_db(),
                       "first": iso(min(dated)) if dated else "", "last": iso(max(dated)) if dated else ""}
             except Exception as e:  # noqa: BLE001
-                wb = {"name": p.name, "error": str(e)}
+                wb = {"name": name, "error": str(e)}
+        try:
+            book = self._ws.workbook_path().name
+        except FileNotFoundError:
+            book = ""
         sts = [st for _, st, _ in infos if st]
         stmts = []
         for p, st, err in infos:
@@ -280,6 +287,7 @@ class Api:
                          "in": money(p.sheet_in), "out": money(p.sheet_out)} for p in pers],
             "unavailable": self._ws.state.unavailable,
             "ready": bool(sts) and bool(wb) and "error" not in (wb or {}),
+            "coop": self._coop_info(), "bookOnDisk": book,
             "platform": sys.platform,
             "homeNote": desktop.HOME_NOTE,
         }
@@ -391,7 +399,7 @@ class Api:
             "sheetRows": n_scope, "sheetFound": n_found, "sheetSetAside": n_set,
             "counts": self._counts(),
             "outside": outside, "months": months,
-            "workbook": self._ws.workbook_path().name,
+            "workbook": self._label,
             "holder": self._holder(), "fund": self._fund(),
         }
 
@@ -692,7 +700,10 @@ class Api:
 
     @_safe
     def open_workbook(self) -> dict:
-        return {"ok": open_path(self._ws.workbook_path())}
+        try:
+            return {"ok": open_path(self._ws.workbook_path())}
+        except FileNotFoundError:
+            return {"error": "The workbook isn't in the workspace any more. The entries now live in the coop records."}
 
     @_safe
     def mark_personal(self, bank_id: str, reason: str = "") -> dict:
@@ -724,7 +735,7 @@ class Api:
         r = self._ensure()
         if r is None:
             return {"notReady": True}
-        cc = run_checks(r, self._ws.workbook_path())
+        cc = self._ws.checks(r)
 
         def out(v):
             if isinstance(v, Decimal):
@@ -807,6 +818,213 @@ class Api:
         self._ws.set_alias(name, member)
         self._run()
         return {"ok": True}
+
+    # ------------------------------------------------------------------ coop records
+    @staticmethod
+    def _out(v):
+        """Decimals -> exact strings, dates -> ISO, recursively."""
+        if isinstance(v, Decimal):
+            return money(v)
+        if isinstance(v, date):
+            return iso(v)
+        if isinstance(v, dict):
+            return {str(k): Api._out(x) for k, x in v.items()}
+        if isinstance(v, (list, tuple)):
+            return [Api._out(x) for x in v]
+        return v
+
+    def _coop_info(self) -> dict:
+        if not self._ws.has_db():
+            return {"db": False}
+        db = self._ws.db()
+        try:
+            return {"db": True, "from": db.meta("imported_from", ""), "at": db.meta("imported_at", ""),
+                    "year": db.meta("coop_year", ""), "report": db.meta_json("import_report", [])}
+        finally:
+            db.close()
+
+    def _bank_word(self, txn_id: str | None) -> str:
+        """Where a ledger entry stands in the bank, in one word ('' when there are no statements yet)."""
+        if not txn_id or self._r is None or txn_id not in self._lmap:
+            return ""
+        st = self._status_sheet(self._lmap[txn_id])
+        return {"matched": "in bank", "linked": "in bank", "unmatched-sheet": "not in bank", "suggested": "possible match",
+                "ignored": "set aside", "no statement": "no statement", "unavailable": "no statement",
+                "transfer charges": ""}.get(st, "")
+
+    def _ready_quiet(self):
+        """Run the matching if the files are there; coop pages work without statements too."""
+        try:
+            return self._ensure()
+        except Exception:  # noqa: BLE001
+            traceback.print_exc()
+            return None
+
+    @_safe
+    def import_preview(self) -> dict:
+        try:
+            plan = self._ws.import_preview()
+        except FileNotFoundError:
+            return {"error": "Add the Paluwagan workbook on the Files page first."}
+        return {"workbook": plan.workbook, "year": plan.year, "counts": plan.counts(),
+                "report": [c.__dict__ for c in plan.report], "replaces": self._ws.has_db()}
+
+    @_safe
+    def import_run(self) -> dict:
+        _, moved = self._ws.import_workbook()
+        self._r = None
+        return {"ok": True, "backup": f"backups/{moved.name}" if moved else ""}
+
+    @_safe
+    def coop(self) -> dict:
+        info = self._coop_info()
+        if not info["db"]:
+            try:
+                book = self._ws.workbook_path().name
+            except FileNotFoundError:
+                book = ""
+            return {"noDb": True, "workbook": book}
+        db = self._ws.db()
+        try:
+            cs = coop_summary(db)
+            views = loan_views(db)
+        finally:
+            db.close()
+        overdue = sorted((v for v in views if v.status == "overdue"), key=lambda v: -v.behind)
+        soon = sorted((v for v in views if v.status == "active" and v.next_due and
+                       (v.next_due - date.today()).days <= 14), key=lambda v: v.next_due)
+        bank = None
+        if self._ready_quiet() is not None:
+            sm = self.summary()
+            if "error" not in sm:
+                c = sm["counts"]
+                bank = {"gap": sm["gap"], "start": sm["start"], "end": sm["end"], "verified": sm["verified"],
+                        "left": c["suggestions"] + c["check"] + c["bank"] + c["sheet"], "fund": sm.get("fund")}
+        return self._out({**cs, "import": info, "bank": bank,
+                          "overdue": [self._loan_row(v) for v in overdue],
+                          "dueSoon": [self._loan_row(v) for v in soon]})
+
+    def _loan_row(self, v, detail: bool = False) -> dict:
+        ln = v.loan
+        d = {"id": ln.id, "borrower": ln.borrower, "memberId": ln.member_id, "membership": ln.membership,
+             "released": ln.released, "principal": ln.principal, "term": ln.term, "rate": ln.rate * 100,
+             "charge": ln.charge, "interest": v.interest, "total": v.total, "paid": v.paid, "balance": v.balance,
+             "instalment": v.instalment, "dueDate": v.due_date, "nextDue": v.next_due, "behind": v.behind,
+             "monthsBehind": v.months_behind, "status": v.status, "notes": v.notes, "row": ln.source_row,
+             "payments": len(v.payments), "releaseTxn": ln.release_txn, "releaseBank": self._bank_word(ln.release_txn)}
+        if detail:
+            d["paymentList"] = [{"seq": p.seq, "amount": p.amount, "date": p.date, "txn": p.transaction_id,
+                                 "bank": self._bank_word(p.transaction_id)} for p in v.payments]
+        return d
+
+    @_safe
+    def loans(self) -> dict:
+        if not self._ws.has_db():
+            return {"noDb": True}
+        self._ready_quiet()
+        db = self._ws.db()
+        try:
+            views = loan_views(db)
+            loose = [t for t in db.transactions()
+                     if t["type"].lower() in ("loans", "loan", "release") and Decimal(t["amount_out"]) and not t["loan_id"]]
+        finally:
+            db.close()
+        rows = [self._loan_row(v) for v in views]
+        return self._out({
+            "loans": rows,
+            "unlinked": [{"id": t["id"], "date": t["date"], "member": t["member"], "amount": Decimal(t["amount_out"]),
+                          "row": t["source_row"], "bank": self._bank_word(t["id"])} for t in loose],
+            "statementsReady": self._r is not None,
+        })
+
+    @_safe
+    def loan(self, loan_id: int) -> dict:
+        self._ready_quiet()
+        db = self._ws.db()
+        try:
+            v = next((x for x in loan_views(db) if x.loan.id == int(loan_id)), None)
+        finally:
+            db.close()
+        if v is None:
+            return {"error": "That loan doesn't exist."}
+        return self._out(self._loan_row(v, detail=True))
+
+    def _bank_names_for(self, name: str) -> list[str]:
+        if self._r is None:
+            al = self._ws.state.aliases
+        else:
+            al = {**self._r.learned_aliases, **self._ws.state.aliases}
+        return sorted(k for k, v in al.items() if v and same_person(v, name) >= 2)
+
+    @_safe
+    def coop_members(self) -> dict:
+        if not self._ws.has_db():
+            return {"noDb": True}
+        r = self._ready_quiet()
+        db = self._ws.db()
+        try:
+            cs = coop_summary(db)
+            views = loan_views(db)
+            members = db.members()
+            txns = db.transactions()
+            year = cs["year"]
+            sav = db.savings()
+        finally:
+            db.close()
+        rows = {x["id"]: x for x in cs["rows"]}
+        by_m = defaultdict(list)
+        for t in txns:
+            if t["member_id"]:
+                by_m[t["member_id"]].append(t)
+        out = []
+        for m in members:
+            ls = [v for v in views if v.loan.member_id == m.id]
+            ts = by_m.get(m.id, [])
+            found = open_ = 0
+            if r is not None:
+                for t in ts:
+                    w = self._bank_word(t["id"])
+                    found += w == "in bank"
+                    open_ += w == "not in bank"
+            logged = sum((Decimal(t["amount_in"]) for t in ts if t["type"].lower() == "savings"), ZERO)
+            saved = sum((v for (y, _), v in sav.get(m.id, {}).items() if y == year), ZERO)
+            row = rows.get(m.id, {})
+            out.append({"id": m.id, "name": m.name, "kind": m.kind, "shares": m.shares, "officer": m.officer,
+                        "savings": saved, "logged": logged, "loans": len(ls),
+                        "owed": sum((max(v.balance, ZERO) for v in ls), ZERO),
+                        "overdue": sum(1 for v in ls if v.status == "overdue"),
+                        "final": row.get("final"), "entries": len(ts), "found": found, "open": open_,
+                        "bankNames": self._bank_names_for(m.name), "note": m.note})
+        unassigned = sorted({t["member"] for t in txns if t["member"] and not t["member_id"]}, key=str.lower)
+        return self._out({"members": out, "unassigned": unassigned, "year": year, "statementsReady": r is not None})
+
+    @_safe
+    def coop_member(self, member_id: int) -> dict:
+        self._ready_quiet()
+        db = self._ws.db()
+        try:
+            st = member_statement(db, int(member_id))
+        finally:
+            db.close()
+        m = st["member"]
+        entries = []
+        for t in st["transactions"]:
+            if self._r is not None and t["id"] in self._lmap:
+                entries.append(self._sheet_dict(self._lmap[t["id"]]))
+            else:
+                amt_in, amt_out = Decimal(t["amount_in"]), Decimal(t["amount_out"])
+                entries.append({"id": t["id"], "side": "sheet", "row": t["source_row"], "date": t["date"],
+                                "dateRaw": t["date_raw"], "dir": "in" if amt_in else "out",
+                                "amount": money(amt_in or amt_out), "name": t["member"], "what": t["type"],
+                                "admin": t["admin"], "sheetNote": t["note"], "status": "", "statusText": ""})
+        entries.sort(key=lambda x: (x["date"] or "", x["id"]))
+        return self._out({
+            "id": m.id, "name": m.name, "kind": m.kind, "shares": m.shares, "officer": m.officer, "note": m.note,
+            "year": st["year"], "months": {str(k): v for k, v in sorted(st["months"].items())},
+            "saved": st["saved"], "logged": st["logged_savings"], "summary": st["summary"],
+            "loans": [self._loan_row(v) for v in st["loans"]], "entries": entries,
+            "bankNames": self._bank_names_for(m.name), "statementsReady": self._r is not None,
+        })
 
     # ------------------------------------------------------------------ search
     @_safe
@@ -908,7 +1126,7 @@ class Api:
     def export(self) -> dict:
         r = self._ensure()
         name = f"Reconciliation {datetime.now():%Y-%m-%d %H%M}.xlsx"
-        path = export(r, self._ws.folder / name, self._ws.state.notes, self._ws.workbook_path())
+        path = export(r, self._ws.folder / name, self._ws.state.notes, self._ws.checks(r))
         open_path(path)
         return {"ok": True, "path": str(path), "name": path.name}
 
@@ -978,7 +1196,7 @@ class Api:
                 write_search_xlsx(path, found["items"], {
                     "query": (q or "").strip(), "filters": label, "at": datetime.now(),
                     "title": "Search results" + (f" – “{q.strip()}”" if (q or "").strip() else ""),
-                    "workbook": self._ws.workbook_path().name,
+                    "workbook": self._ws.ledger_label(),
                     "statements": ", ".join(f"{st.label} ({st.file})" for st in r.statements),
                 })
         if fmt == "xlsx" and self._window:

@@ -17,6 +17,11 @@ The **Release** page decides who is paid next. Someone is **held back** automati
 ### Recording, correcting and the audit log
 
 - When the app opens, **choose who you are** (a 4-digit PIN is optional). Every change is saved with your name.
+- **System Administrator:** one person (or more) signs in with a password and has full access. Only they can add people,
+  change roles and reset PINs, export or import a shared backup, import the workbook again, start over or restore a backup,
+  change the release order, rotation and hold rules, void entries and loans, and release someone who is on hold.
+  Until someone is made System Administrator, everyone can do everything. Set one up, or reset a forgotten password, with
+  `paluwagan admin <workspace folder>` (it asks for the name and password; only a salted hash is stored, in the records).
 - **+ New** (top right) records a savings deposit, a loan payment, a new loan, other money in or out, or a new member. Linked records move together: a savings deposit also credits the member's month, a payment goes on its loan, and a new loan also records the money going out.
 - Open any entry, loan or member to **Edit** it (you must say why) or **Void** it. Nothing is deleted: a voided record stops counting but stays visible with the reason.
 - **+ New → Loan request** puts someone in the loan queue on the **Release** page; the money only goes out when an officer releases it.
@@ -114,6 +119,7 @@ cd ~/Documents/paluwagan-reconciler
 .venv/bin/paluwagan coop workspace           # print the Coop Summary and overdue loans
 .venv/bin/paluwagan import workspace         # import the workbook into the coop records
 .venv/bin/paluwagan audit workspace          # check the audit log is intact
+.venv/bin/paluwagan admin workspace          # set up the System Administrator / reset their password
 .venv/bin/paluwagan export workspace -o report.xlsx
 ```
 

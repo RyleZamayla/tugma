@@ -1302,7 +1302,7 @@ async function entryForm({ type, entry = null, memberId = null, loanId = null })
     ls.addEventListener("change", hint); hint();
   }
   const dt = $("#f-date"), mo = $("#f-month");
-  if (dt && mo && !entry) dt.addEventListener("change", () => { if (dt.value) mo.value = String(new Date(dt.value).getMonth() + 1); });
+  if (dt && mo && !entry) dt.addEventListener("change", () => { if (dt.value) { mo.value = String(new Date(dt.value).getMonth() + 1); mo.dispatchEvent(new Event("change")); } });
 }
 
 async function loanForm(loan = null, memberId = null) {
@@ -1558,7 +1558,7 @@ function tSel(st, k, icon, anyLabel, opts) {
   const cur = S[st][k] || "", name = `t:${st}:${k}`;
   const lab = cur ? (opts.find(o => o[0] === cur) || [cur, cur])[1] : anyLabel;
   return `<div class="ddwrap"><button class="fbtn ${cur ? "set" : ""} ${S.pop === name ? "open" : ""}" data-act="tpop" data-v="${name}">${ic(icon)}<span>${esc(lab)}</span>${ic("chev", 13)}</button>
-    ${S.pop === name ? `<div class="pop"><div class="plist">${[["", anyLabel], ...opts].map(([v, l]) =>
+    ${S.pop === name ? `<div class="pop">${opts.length > COMBO_SEARCH_MIN ? `<input class="f tsel-q" placeholder="Search ${opts.length}…" autocomplete="off">` : ""}<div class="plist">${[["", anyLabel], ...opts].map(([v, l]) =>
       `<button class="popt ${cur === v ? "on" : ""}" data-act="tset" data-st="${st}" data-k="${k}" data-v="${esc(v)}">${esc(l)}</button>`).join("")}</div></div>` : ""}</div>`;
 }
 function tDates(st) {
@@ -1582,6 +1582,13 @@ function tDates(st) {
 function tSearch(st, placeholder) {
   return `<label class="tsearch">${ic("search", 14)}<input id="ts-${st}" data-st="${st}" placeholder="${esc(placeholder)}" value="${esc(S[st].q || "")}" autocomplete="off"></label>`;
 }
+// search inside a long toolbar dropdown: hide the options that don't match
+document.addEventListener("input", e => {
+  if (!e.target.classList?.contains("tsel-q")) return;
+  const words = normTxt(e.target.value).split(/\s+/).filter(Boolean);
+  e.target.parentElement.querySelectorAll(".plist .popt").forEach((b, i) =>
+    b.classList.toggle("hidden", i > 0 && !words.every(w => normTxt(b.textContent).includes(w))));
+});
 // typing in a toolbar search box: re-render the page after a pause, keeping the caret
 document.addEventListener("input", e => {
   const st = e.target.dataset && e.target.dataset.st;
@@ -1831,6 +1838,153 @@ async function holdForm() {
     },
   });
 }
+
+// ------------------------------------------------------------------ one dropdown for the whole app
+// Every <select class="f"> is drawn as a Tugma picker. The <select> stays (hidden) and holds the value, so forms
+// read .value and listen for "change" as before. Lists longer than COMBO_SEARCH_MIN get a search box.
+const COMBO_SEARCH_MIN = 8;
+const normTxt = t => (t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+let COMBO = null;
+function comboItems(sel) {
+  const out = [];
+  [...sel.children].forEach(el => {
+    if (el.tagName === "OPTGROUP") [...el.children].forEach(o => out.push({ v: o.value, t: o.textContent, g: el.label, dis: o.disabled }));
+    else out.push({ v: el.value, t: el.textContent, g: "", dis: el.disabled });
+  });
+  return out.map((it, i) => ({ ...it, i, ph: i === 0 && it.v === "" && /(…|\.\.\.)$/.test(it.t.trim()) }));
+}
+function enhanceSelect(sel) {
+  if (sel.dataset.combo) return;
+  sel.dataset.combo = "1";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "f combo-btn";
+  btn.style.cssText = sel.style.cssText;
+  if (sel.id) btn.dataset.for = sel.id;
+  sel.classList.add("combo-src");
+  sel.after(btn);
+  sel._comboSync = () => {
+    const o = sel.selectedOptions[0];
+    btn.innerHTML = `<span class="cl ${!o || o.value === "" ? "cph" : ""}">${esc(o ? o.textContent : "")}</span>${ic("chev", 14)}`;
+    btn.disabled = sel.disabled;
+  };
+  sel._comboSync();
+  sel.addEventListener("change", sel._comboSync);
+  btn.addEventListener("click", () => comboOpen(sel, btn));
+  btn.addEventListener("keydown", e => {
+    if (["ArrowDown", "ArrowUp", "Enter", " "].includes(e.key)) { e.preventDefault(); e.stopPropagation(); comboOpen(sel, btn); }
+    else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); comboOpen(sel, btn, e.key); }
+  });
+}
+function comboOpen(sel, btn, typed = "") {
+  if (COMBO && COMBO.sel === sel) { comboClose(); return; }
+  comboClose();
+  const items = comboItems(sel);
+  const searchable = items.filter(x => !x.ph).length > COMBO_SEARCH_MIN;
+  const el = document.createElement("div");
+  el.className = "combo-pop";
+  el.innerHTML = `${searchable ? `<label class="combo-q">${ic("search", 14)}<input placeholder="Search ${items.filter(x => !x.ph && x.v !== "new").length}…" autocomplete="off" spellcheck="false"></label>` : ""}
+    <div class="combo-list" role="listbox" tabindex="-1"></div>${searchable ? '<div class="combo-foot"></div>' : ""}`;
+  document.body.appendChild(el);
+  btn.classList.add("open");
+  COMBO = { sel, btn, el, items, q: searchable ? typed : "", active: -1 };
+  comboRender(true);
+  comboPlace();
+  const inp = el.querySelector("input");
+  if (inp) {
+    inp.value = COMBO.q;
+    inp.focus();
+    inp.addEventListener("input", () => { COMBO.q = inp.value; COMBO.active = 0; comboRender(); });
+  } else el.querySelector(".combo-list").focus();
+  el.addEventListener("keydown", comboKey);
+  el.addEventListener("mousedown", e => { const b = e.target.closest(".copt"); if (b) { e.preventDefault(); comboPick(+b.dataset.i); } });
+  el.addEventListener("mousemove", e => { const b = e.target.closest(".copt"); if (b && +b.dataset.k !== COMBO.active) { COMBO.active = +b.dataset.k; comboMark(); } });
+}
+function comboRender(first = false) {
+  const c = COMBO;
+  const words = normTxt(c.q).split(/\s+/).filter(Boolean);
+  const hit = it => words.every(w => normTxt(it.t).includes(w));
+  const vis = c.items.filter(it => !it.ph && !it.dis && (it.v === "new" || hit(it)));
+  const real = vis.filter(it => it.v !== "new");
+  c.vis = vis;
+  if (first) c.active = Math.max(vis.findIndex(it => it.v === c.sel.value && c.sel.value !== ""), 0);
+  c.active = Math.min(Math.max(c.active, 0), vis.length - 1);
+  const mark = t => {
+    if (!words.length) return esc(t);
+    const n = normTxt(t), w = words.find(x => n.includes(x));
+    if (!w) return esc(t);
+    const i = n.indexOf(w);
+    return esc(t.slice(0, i)) + "<mark>" + esc(t.slice(i, i + w.length)) + "</mark>" + esc(t.slice(i + w.length));
+  };
+  let html = "", g = null;
+  vis.forEach((it, k) => {
+    if (it.v !== "new" && it.g && it.g !== g) { g = it.g; html += `<div class="combo-g">${esc(g)}</div>`; }
+    html += `<button type="button" class="copt ${it.v === "new" ? "new" : ""} ${it.v === c.sel.value && it.v !== "" ? "on" : ""}" data-i="${it.i}" data-k="${k}" role="option">${it.v === "new" ? esc(it.t) : mark(it.t)}</button>`;
+  });
+  if (!real.length) html = `<div class="combo-empty">${words.length ? `Nothing matches “${esc(c.q)}”.` : "Nothing to choose."}</div>` + html;
+  c.el.querySelector(".combo-list").innerHTML = html;
+  const foot = c.el.querySelector(".combo-foot");
+  if (foot) foot.textContent = words.length ? `${real.length} of ${c.items.filter(x => !x.ph && x.v !== "new").length}` : "Type to narrow the list · ↑ ↓ Enter";
+  comboMark();
+}
+function comboMark() {
+  const c = COMBO;
+  c.el.querySelectorAll(".copt").forEach(b => b.classList.toggle("act", +b.dataset.k === c.active));
+  const a = c.el.querySelector(".copt.act");
+  if (a) a.scrollIntoView({ block: "nearest" });
+}
+function comboPlace() {
+  const c = COMBO, r = c.btn.getBoundingClientRect();
+  const below = window.innerHeight - r.bottom - 12, above = r.top - 12;
+  const up = below < 260 && above > below;
+  const room = Math.min(up ? above : below, 380);
+  c.el.style.left = Math.min(r.left, window.innerWidth - Math.max(r.width, 260) - 8) + "px";
+  c.el.style.width = Math.max(r.width, 260) + "px";
+  c.el.style.top = up ? "" : (r.bottom + 4) + "px";
+  c.el.style.bottom = up ? (window.innerHeight - r.top + 4) + "px" : "";
+  c.el.querySelector(".combo-list").style.maxHeight = Math.max(room - (c.el.querySelector(".combo-q") ? 80 : 10), 120) + "px";
+}
+function comboKey(e) {
+  const c = COMBO;
+  if (!c) return;
+  e.stopPropagation();                   // Enter / Esc here must not submit or close the form behind
+  if (e.key === "ArrowDown") { e.preventDefault(); c.active = Math.min(c.active + 1, c.vis.length - 1); comboMark(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); c.active = Math.max(c.active - 1, 0); comboMark(); }
+  else if (e.key === "Enter") { e.preventDefault(); const it = c.vis[c.active]; if (it) comboPick(it.i); }
+  else if (e.key === "Escape") { e.preventDefault(); const b = c.btn; comboClose(); b.focus(); }
+  else if (e.key === "Tab") { comboClose(); }
+}
+function comboPick(i) {
+  const c = COMBO, it = c.items[i];
+  if (!it) return;
+  const changed = c.sel.value !== it.v;
+  c.sel.value = it.v;
+  const b = c.btn;
+  comboClose();
+  if (changed) c.sel.dispatchEvent(new Event("change", { bubbles: true }));
+  b.focus();
+}
+function comboClose() {
+  if (!COMBO) return;
+  COMBO.btn.classList.remove("open");
+  COMBO.el.remove();
+  COMBO = null;
+}
+document.addEventListener("mousedown", e => { if (COMBO && !COMBO.el.contains(e.target) && !COMBO.btn.contains(e.target)) comboClose(); }, true);
+document.addEventListener("scroll", e => { if (COMBO && !COMBO.el.contains(e.target)) comboClose(); }, true);
+window.addEventListener("resize", comboClose);
+new MutationObserver(muts => {
+  for (const m of muts) {
+    const t = m.target;
+    if (t.tagName === "SELECT" || t.parentElement?.tagName === "SELECT") (t.closest("select")?._comboSync || (() => {}))();
+    m.addedNodes.forEach(n => {
+      if (n.nodeType !== 1) return;
+      if (n.matches?.("select.f")) enhanceSelect(n);
+      n.querySelectorAll?.("select.f").forEach(enhanceSelect);
+    });
+  }
+}).observe(document.body, { childList: true, subtree: true });
+document.querySelectorAll("select.f").forEach(enhanceSelect);
 
 // ------------------------------------------------------------------ share: backup file export / import (merge)
 function backupExportForm() {
@@ -2116,7 +2270,7 @@ function modal({ title, body, ok = "Save", onOk, cancel = "Cancel", danger = fal
   if (first) first.focus();
   $("#modal").addEventListener("keydown", e => { if (e.key === "Enter" && e.target.tagName === "INPUT") $("#m-ok").click(); if (e.key === "Escape") closeModal(); });
 }
-function closeModal() { $("#modal")?.remove(); $("#mshade")?.remove(); }
+function closeModal() { comboClose(); $("#modal")?.remove(); $("#mshade")?.remove(); }
 
 function setAside(id) {
   const x = S.items[id];

@@ -23,6 +23,7 @@ from ..crosscheck import same_person
 from ..ledger import LedgerEntry
 from ..records import ENTRY_TYPES, RecordError, Records, pin_ok
 from .. import release as rel
+from .. import sync
 from .. import desktop
 from ..desktop import copy_text, open_path
 from ..recon import (BANK_ONLY_KINDS, MERCHANT_PERSONAL, Match, fund_position, gap_breakdown, holder_summary,
@@ -102,6 +103,22 @@ def iso(d) -> str:
     return d.isoformat() if isinstance(d, date) else ""
 
 
+def _app_version() -> str:
+    try:
+        from importlib.metadata import version
+        return version("paluwagan-reconciler")
+    except Exception:
+        return ""
+
+
+def _count_by(changes) -> dict:
+    out: dict[str, int] = {}
+    for c in changes:
+        k = sync.TABLE_LABEL.get(c.table, c.table)
+        out[k] = out.get(k, 0) + 1
+    return out
+
+
 class Api:
     def __init__(self, ws: Workspace):
         self._ws = ws
@@ -111,6 +128,7 @@ class Api:
         self._error = ""
         self._names: dict = {}
         self._user = ""        # who is using the app (chosen on open); stamped on every change
+        self._sync = None      # an opened backup file waiting to be merged: (Incoming, Plan)
 
     # ------------------------------------------------------------------ helpers
     def _safe(fn):  # noqa: N805 – decorator
@@ -886,6 +904,108 @@ class Api:
         self._r = None
         return {"ok": True, "backup": f"backups/{moved.name}" if moved else ""}
 
+    # ---- sharing: one password-protected backup file, merged on import (sync.py)
+    def _save_dialog(self, name: str, types: tuple[str, ...]):
+        if not self._window:
+            return self._ws.folder / name
+        import webview
+        res = self._window.create_file_dialog(webview.FileDialog.SAVE, directory=str(Path.home() / "Documents"),
+                                              save_filename=name, file_types=types)
+        if not res:
+            return None
+        return Path(res if isinstance(res, str) else res[0])
+
+    def backup_export(self, password: str) -> dict:
+        """Save everything into one .tugma file, encrypted with the password."""
+        if len(password or "") < sync.MIN_PASSWORD:
+            return {"error": f"Use a password of at least {sync.MIN_PASSWORD} characters."}
+        path = self._save_dialog(f"Tugma backup {datetime.now():%Y-%m-%d %H%M}{sync.EXT}",
+                                 (f"Tugma backup (*{sync.EXT})",))
+        if path is None:
+            return {"cancelled": True}
+        if path.suffix.lower() != sync.EXT:
+            path = path.with_name(path.name + sync.EXT)
+        try:
+            ws_folder = self._ws.folder.resolve()
+            if ws_folder == path.parent.resolve() or ws_folder in path.parent.resolve().parents:
+                return {"error": "Save the backup outside the workspace folder (e.g. Documents), so it isn't "
+                                 "mixed in with the records it holds."}
+        except OSError:
+            pass
+        with self._lock:
+            try:
+                out = sync.export(self._ws, path, password, self._user or "", _app_version())
+            except sync.SyncError as e:
+                return {"error": str(e)}
+        return {"ok": True, "path": out["path"], "name": path.name, "size": out["size"],
+                "statements": out["statements"], "records": out["records"], "fingerprint": out.get("fingerprint", "")}
+
+    def backup_pick(self) -> dict:
+        if not self._window:
+            return {"cancelled": True}
+        import webview
+        res = self._window.create_file_dialog(webview.FileDialog.OPEN, allow_multiple=False,
+                                              file_types=(f"Tugma backup (*{sync.EXT})", "All files (*.*)"))
+        if not res:
+            return {"cancelled": True}
+        p = res if isinstance(res, str) else res[0]
+        return {"path": str(p), "name": Path(p).name}
+
+    @_safe
+    def backup_preview(self, path: str, password: str) -> dict:
+        """Open the file and work out what importing it would change. Nothing is changed yet."""
+        self._backup_close()
+        try:
+            inc = sync.open_backup(path, password)
+        except sync.SyncError as e:
+            return {"error": str(e)}
+        try:
+            plan = sync.plan(self._ws, inc)
+        except sync.SyncError as e:
+            inc.close()
+            return {"error": str(e)}
+        self._sync = (inc, plan)
+        m = plan.manifest
+        new = [c for c in plan.take if c.kind == "new"]
+        return self._out({
+            "kind": plan.kind, "name": inc.name, "nothing": plan.nothing_to_do(),
+            "from": {"by": m.get("by", ""), "made": m.get("made", ""), "copy": m.get("replica", ""), "app": m.get("app", ""),
+                     "intact": m.get("intact", True), "fingerprint": m.get("fingerprint", "")},
+            "new": len(new), "updated": len(plan.take) - len(new), "kept": plan.kept,
+            "newByType": _count_by(new), "updatedByType": _count_by([c for c in plan.take if c.kind != "new"]),
+            "conflicts": [sync.describe(c) for c in plan.conflicts], "log": len(plan.audit_new),
+            "decisions": plan.state_added, "notes": plan.state_notes,
+            "statements": [f.name for f in plan.files_new], "statementsKept": plan.files_kept,
+            "workbook": plan.workbook_new.name if plan.workbook_new else "",
+            "user": self._user,
+        })
+
+    @_safe
+    def backup_apply(self, choices: dict) -> dict:
+        if not getattr(self, "_sync", None):
+            return {"error": "Open the backup again."}
+        if not self._user:
+            return {"error": "Choose who you are first.", "needUser": True}
+        inc, plan = self._sync
+        try:
+            res = sync.apply(self._ws, inc, plan, choices or {}, self._user)
+        except sync.SyncError as e:
+            return {"error": str(e)}
+        self._backup_close()
+        self._r = None
+        return {"ok": True, **res}
+
+    @_safe
+    def backup_cancel(self) -> dict:
+        self._backup_close()
+        return {"ok": True}
+
+    def _backup_close(self) -> None:
+        cur = getattr(self, "_sync", None)
+        if cur:
+            cur[0].close()
+        self._sync = None
+
     @_safe
     def coop(self) -> dict:
         info = self._coop_info()
@@ -1377,7 +1497,19 @@ class Api:
         before = json.loads(e["before"]) if e["before"] else None
         after = json.loads(e["after"]) if e["after"] else None
         if e["entity"] == "records":
-            return [{"field": "rows fingerprinted", "to": str((after or {}).get("count", ""))}]
+            a = after or {}
+            if "from" in a:          # a backup was merged in (sync.py)
+                out = [{"field": "backup", "from": "", "to": a["from"]}]
+                if a.get("by") or a.get("made"):
+                    out.append({"field": "made by", "from": "", "to": " ".join(x for x in (a.get("by", ""),
+                                                                                     a.get("made", "")[:16].replace("T", " ")) if x)})
+                if a.get("install"):
+                    out.append({"field": "result", "from": "", "to": "this computer set up from it"})
+                else:
+                    out.append({"field": "result", "from": "", "to": f"{a.get('added', 0)} new, {a.get('updated', 0)} changed, "
+                                f"{a.get('conflicts', 0)} chosen, {a.get('log', 0)} log entries added"})
+                return out
+            return [{"field": "rows fingerprinted", "to": str(a.get("count", ""))}]
         out = []
         keys = (after or before or {}).keys()
         for k in keys:

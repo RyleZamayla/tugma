@@ -163,6 +163,13 @@ PAGES.files = async function () {
   content().innerHTML = `<div class="page">
     ${f.homeNote ? `<div class="gap missing" style="margin-bottom:18px"><div class="txt"><b>Where your data is kept:</b> ${esc(f.homeNote)}
       <div class="small muted" style="margin-top:4px">${esc(f.folder)}</div></div></div>` : ""}
+    <div class="card"><div class="hd"><h2>Share with others</h2>
+      <div class="right btns"><button class="btn" data-act="backupImport">Import a backup…</button>
+        <button class="btn primary" data-act="backupExport">Export a backup…</button></div></div>
+      <div class="bd"><p class="lead" style="margin:0">One password-protected file with everything: the coop records, the matching decisions, the statements and the workbook.
+        Send it to another officer and they <b>import</b> it into Tugma. Each of you can keep working; importing merges the changes,
+        and if you both changed the same record, Tugma shows you both versions and you choose. Your data is backed up before every import.</p></div></div>
+
     <div class="card"><div class="hd"><span class="step ${stOk ? "done" : ""}">1</span><h2>BPI bank statements</h2>
       <div class="right"><button class="btn primary" data-act="pickStmts">Add statements…</button></div></div>
       <div class="bd"><p class="lead">Add <b>every</b> statement PDF for the account, so every date in the sheet can be checked.
@@ -1428,7 +1435,7 @@ function voidForm({ what, detail, onVoid }) {
 // ------------------------------------------------------------------ change history (audit entries)
 const ACTION_TXT = { add: "Added", edit: "Changed", void: "Voided", adjust: "Corrected", link: "Linked", import: "Imported",
   upgrade: "Upgraded", pin: "PIN changed", "pin cleared": "PIN cleared", release: "Released", cancel: "Cancelled", reopen: "Reopened",
-  move: "Moved", hold: "Put on hold", lift: "Hold lifted", set: "Set", remove: "Removed" };
+  move: "Moved", hold: "Put on hold", lift: "Hold lifted", set: "Set", remove: "Removed", merge: "Merged" };
 function histHtml(list, opts = {}) {
   if (!list || !list.length) return '<p class="muted small" style="margin:0">No changes recorded.</p>';
   return `<ol class="hist">${list.map(h => `<li class="h-${esc(h.action)}">
@@ -1825,6 +1832,105 @@ async function holdForm() {
   });
 }
 
+// ------------------------------------------------------------------ share: backup file export / import (merge)
+function backupExportForm() {
+  modal({
+    title: "Export a backup", ok: "Choose where to save…",
+    body: `<p style="margin:0 0 6px">Everything goes in one file: coop records, matching decisions, statements and the workbook.
+        It's locked with a password, so it can be sent by chat or email or kept in the cloud.</p>
+      <div class="fgrid"><div><label class="f">Password</label><input class="f" type="password" id="b-pw" autocomplete="new-password" placeholder="at least 8 characters"></div>
+        <div><label class="f">Type it again</label><input class="f" type="password" id="b-pw2" autocomplete="new-password"></div></div>
+      <div class="gap missing" style="margin:12px 0 0"><div class="txt small"><b>Don't lose the password.</b> Without it the file can't be opened by anyone, including you.
+        Send it separately from the file (e.g. tell them in person or by phone), not in the same message.</div></div>`,
+    onOk: async () => {
+      const pw = $("#b-pw").value;
+      if (pw.length < 8) { toast("Use a password of at least 8 characters.", "bad"); return false; }
+      if (pw !== $("#b-pw2").value) { toast("The two passwords don't match.", "bad"); return false; }
+      const r = await call("backup_export", pw);
+      if (r.cancelled) return false;
+      modal({ title: "Backup saved", ok: "", cancel: "Done",
+        body: `<p style="margin:0 0 8px"><b>${esc(r.name)}</b> (${(r.size / 1048576).toFixed(1)} MB)</p>
+          <div class="small muted" style="word-break:break-all">${esc(r.path)}</div>
+          <p class="small" style="margin:12px 0 0">It holds ${r.records ? "the coop records, " : ""}${plural(r.statements, "statement")} and your matching decisions.
+            ${r.fingerprint ? `Audit log fingerprint at export: <b class="num">${esc(r.fingerprint)}</b>.` : ""}</p>
+          <p class="small muted" style="margin:8px 0 0">Anyone with the file <b>and</b> the password can see every member's records. Share both only with officers.</p>` });
+      return false;
+    },
+  });
+}
+async function backupImportFlow() {
+  if (!await needUser()) return;
+  const f = await call("backup_pick");
+  if (f.cancelled) return;
+  modal({
+    title: "Import a backup", ok: "Open",
+    body: `<p style="margin:0 0 4px"><b>${esc(f.name)}</b></p>
+      <label class="f">Password</label><input class="f" type="password" id="b-pw" autocomplete="off">
+      <p class="small muted" style="margin:10px 0 0">Nothing changes yet: you'll see what the backup would add or change first.</p>`,
+    onOk: async () => {
+      const r = await call("backup_preview", f.path, $("#b-pw").value);
+      setTimeout(() => backupPreview(r), 0);
+    },
+  });
+}
+function backupPreview(r) {
+  const fr = r.from || {};
+  const who = fr.by ? `${esc(fr.by)}'s copy` : "another copy";
+  const when = fr.made ? ` from ${d(fr.made.slice(0, 10))} ${esc(fr.made.slice(11, 16))}` : "";
+  if (r.nothing) {
+    call("backup_cancel");
+    modal({ title: "Already up to date", ok: "", cancel: "Close",
+      body: `<p style="margin:0">Everything in <b>${esc(r.name)}</b> (${who}${when}) is already here. Nothing to import.</p>` });
+    return;
+  }
+  const byType = o => Object.entries(o).map(([k, n]) => `${n} ${esc(k.toLowerCase())}${n === 1 ? "" : "s"}`).join(", ");
+  const line = (n, txt) => n ? `<li>${txt}</li>` : "";
+  const lastTxt = e => e ? `${esc(e.user || "someone")} · ${d(e.at.slice(0, 10))} ${esc(e.at.slice(11, 16))}${e.reason ? ` · “${esc(e.reason)}”` : ""}` : "no record of who";
+  const val = v => v === null || v === undefined || v === "" ? '<span class="muted">empty</span>' : esc(String(v));
+  const conflicts = r.conflicts.map((c, i) => `<div class="conflict">
+      <div class="ch"><span class="pill warn">${esc(c.what)}</span> <b>${esc(c.title)}</b></div>
+      <table class="t small"><thead><tr><th></th><th>On this computer</th><th>In the backup</th></tr></thead><tbody>
+        ${c.fields.map(x => `<tr><td class="muted nw">${esc(x.field.replace(/_/g, " "))}</td><td>${val(x.ours)}</td><td>${val(x.theirs)}</td></tr>`).join("")}
+        <tr><td class="muted nw">changed by</td><td>${lastTxt(c.ours)}</td><td>${lastTxt(c.theirs)}</td></tr></tbody></table>
+      <div class="pick"><label><input type="radio" name="cf${i}" value="ours" data-key="${esc(c.key)}"> Keep this computer's</label>
+        <label><input type="radio" name="cf${i}" value="theirs" data-key="${esc(c.key)}"> Take the backup's</label></div></div>`).join("");
+  modal({
+    title: r.kind === "install" ? "Set up this computer from the backup?" : "Merge this backup?",
+    ok: r.kind === "install" ? "Set up" : "Merge",
+    body: `<p style="margin:0 0 10px"><b>${esc(r.name)}</b> · ${who}${when}${fr.copy ? ` <span class="muted small">(copy ${esc(fr.copy)})</span>` : ""}</p>
+      ${fr.intact === false ? `<div class="gap missing" style="margin:0 0 10px"><div class="txt"><b>The audit log in this backup was not intact when it was exported.</b> Check with whoever sent it before importing.</div></div>` : ""}
+      ${r.kind === "install" ? `<p style="margin:0 0 8px">This computer has no coop records yet. It will get everything in the backup and from then on be a copy of its own that can be merged back.</p>` : ""}
+      <ul class="help-list" style="margin:0 0 6px">
+        ${line(r.new, `<b>${r.new}</b> new: ${byType(r.newByType)}`)}
+        ${line(r.updated, `<b>${r.updated}</b> changed in the backup: ${byType(r.updatedByType)}`)}
+        ${line(r.kept, `<b>${r.kept}</b> changed here more recently: yours are kept`)}
+        ${line(r.log, `<b>${r.log}</b> audit log entries added, with who, when and why`)}
+        ${line(r.decisions, `<b>${r.decisions}</b> matching decisions added`)}
+        ${line(r.statements.length, `<b>${r.statements.length}</b> new statement${r.statements.length === 1 ? "" : "s"}: ${r.statements.map(esc).join(", ")}`)}
+        ${r.workbook ? `<li>The workbook <b>${esc(r.workbook)}</b></li>` : ""}
+      </ul>
+      ${r.statementsKept.length ? `<p class="small muted" style="margin:4px 0">Kept your copy of ${r.statementsKept.map(esc).join(", ")} (the backup has a different file with the same name).</p>` : ""}
+      ${r.notes.map(n => `<p class="small muted" style="margin:4px 0">${esc(n)}</p>`).join("")}
+      ${r.conflicts.length ? `<h3 style="font-size:14px;margin:14px 0 4px">Changed on both computers · ${r.conflicts.length}</h3>
+        <p class="small muted" style="margin:0 0 8px">Choose which version to keep for each. Your choice goes in the audit log.</p>${conflicts}` : ""}
+      <p class="small muted" style="margin:12px 0 0">Your current data is backed up first (Files → Backups), so this can be undone.</p>`,
+    onOk: async () => {
+      const choices = {};
+      for (const c of r.conflicts) {
+        const el = document.querySelector(`#modal input[data-key="${CSS.escape(c.key)}"]:checked`);
+        if (!el) { toast("Choose a version for every record changed on both computers.", "bad"); return false; }
+        choices[c.key] = el.value;
+      }
+      const res = await call("backup_apply", choices);
+      toast(res.installed ? "Set up from the backup." : `Merged: ${res.added} new, ${res.updated} changed${res.conflicts ? `, ${res.conflicts} chosen by you` : ""}.`, "good");
+      await afterChange();
+    },
+  });
+  $("#modal").classList.add("wide");
+  $("#m-cancel").addEventListener("click", () => call("backup_cancel"));
+  $("#mshade").addEventListener("click", () => call("backup_cancel"));
+}
+
 // ------------------------------------------------------------------ search
 PAGES.search = async function () {
   const any = S.q || hasFilters();
@@ -1878,6 +1984,7 @@ PAGES.help = async function () {
       <li><b>Members</b>: each member's savings by month, loans, profit share and entries, and the names their transfers come from.</li>
       <li><b>Release</b>: who gets a loan or their year-end payout first, and who is held back (overdue loan, missing savings, a payment not in the bank, or an officer's hold).</li>
       <li><b>Entries</b>: every peso in and out, to find, open, correct or void.</li>
+      <li><b>Files → Share with others</b>: export everything into one password-protected file for another officer, or import theirs. Changes from both computers are merged; if you both changed the same record, you choose.</li>
       <li><b>Bank matching</b>: every entry lined up with the bank statements, with whatever doesn't match.</li>
       <li><b>Audit log</b>: every change to the records, with who made it, when and why.</li>
     </ul>
@@ -2271,6 +2378,8 @@ const ACTS = {
   apage: el => { S.af.offset = Number(el.dataset.o); PAGES.audit().then(() => content().scrollTo(0, 0)); },
   copyFp: async el => { await call("copy_text", `Tugma audit log fingerprint ${el.dataset.fp} (${new Date().toLocaleString()})`); toast("Fingerprint copied."); },
   goAudit: () => go("audit"),
+  backupExport: () => backupExportForm(),
+  backupImport: () => backupImportFlow(),
   // shared toolbar
   tpop: el => { S.pop = S.pop === el.dataset.v ? null : el.dataset.v; go(S.page); },
   tset: el => { const o = S[el.dataset.st]; if (el.dataset.v) o[el.dataset.k] = el.dataset.v; else delete o[el.dataset.k]; o.offset = 0; S.pop = null; go(S.page); },

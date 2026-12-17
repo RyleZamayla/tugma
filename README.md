@@ -1,8 +1,14 @@
-# Tugma – the Paluwagan reconciler
+# Tugma – coop records, checked against the bank
 
 *Tugma* is Filipino for “matches” or “fits together”: it matches the Paluwagan sheet to the bank.
 
-A desktop app (Mac and Windows) that checks the **Trans** sheet of the Paluwagan workbook against **BPI statement PDFs**. It matches every bank transaction to the sheet entry or entries it belongs to. Then it shows, in plain words, what's left over on each side and explains the difference in totals down to the centavo.
+A desktop app (Mac and Windows) for the coop: members, shares, savings, loans and profit share, checked against **BPI statement PDFs**. It started as a reconciler for the Paluwagan workbook and is replacing it: the workbook is imported once, and the app keeps the records from then on. Every entry is matched to the bank transaction it belongs to, and whatever doesn't match is explained in plain words, down to the centavo.
+
+### Moving off the spreadsheet
+
+On the **Files** page, **Import the workbook** copies the **Trans**, **Savings** and **Loans** sheets (and the shares and officers on **Summary**) into `workspace/tugma.db`. Before anything is saved, a report shows whether the coop savings, loan profit and unpaid loans agree with the Summary sheet, and lists anything odd (loans that don't follow principal × 5% × term, names that aren't clearly one member, and so on). The **Bank Accounts** and **Final** sheets hold account and phone numbers and are never read. Importing again replaces the records, and the previous ones are kept as a backup.
+
+Share per head is worked out from the members' shares and the members marked as officers, not from typed-in numbers, so it can differ from the sheet's. The import report says by how much. Entering new loans, payments and savings in the app is the next step; until then, import again whenever the workbook changes.
 
 ## Setup (once)
 
@@ -44,12 +50,12 @@ The window has a sidebar with these pages:
 
 | Page | What it's for |
 |---|---|
-| **Files** | Add **every** BPI statement PDF and the workbook with the **Trans** sheet. Use the buttons, or drag the files from Finder onto the window. Each file is checked as it's added. A timeline shows which dates have a statement, which are **missing**, and which **BPI can't provide**. |
-| **Summary** | Do the sheet and the bank agree? If not, by how much, and *why*, line by line. How many sheet entries were found in the bank, how many are left to review, and a month-by-month comparison. |
-| **To review** | The work list: *Possible matches* to confirm, *Bank money not in the sheet*, *Sheet entries not in the bank*, and *In and straight out*. Each item has **Find match**, **Set aside** (with a reason) and **Note**. |
-| **Matched & set aside** | Everything already matched, everything you set aside (with **Undo**), and bank charges such as fees, interest, tax and shop payments. |
-| **Members** | Each member's sheet entries and whether the bank shows them. |
-| **Bank names** | The names BPI shows on transfers (e.g. *FROM: JUAN D DELA CRUZ*). Tell the app which member each one is, so it matches more on its own. |
+| **Coop summary** | Coop savings, loan profit, the officer incentive, share per head, expected vs logged cash on hand, loans that are overdue, a bank check, and each member's payout if the coop year closed today. |
+| **Loans** | Every loan: principal, 5% a month interest, term (months, paid monthly), total, paid, balance and status (*paid*, *active* or *overdue* with how many months behind). Open a loan for its schedule, payments and whether the bank shows the release and each payment. Also lists money released with no loan. |
+| **Members** | Each member's shares, savings by month (credited vs logged), loans, profit share and final, with their entries. Non-member borrowers are listed too. The **Bank names** tab says which member is behind each name BPI shows on transfers (e.g. *FROM: JUAN D DELA CRUZ*), so more payments match on their own. |
+| **Bank matching** | *Overview*: do the records and the bank agree, and if not, why, line by line. *To review*: possible matches, matches to check, bank money not in the records, entries not in the bank, money in and straight out. *Matched & set aside*: everything already matched or set aside (with **Undo**), the account holder's own money and bank charges. |
+| **Search & filter** | Search the bank and the records together, filter, and export what you find. |
+| **Files** | The BPI statement PDFs, the Paluwagan workbook, and **importing the workbook into the coop records**. A timeline shows which dates have a statement, which are **missing**, and which **BPI can't provide**. |
 | **How it works** | A plain-language explanation of the matching. |
 
 The search box at the top searches both the bank and the sheet. **Search & filter** in the sidebar adds filters: money in/out, bank or sheet, dates (any statement, any month, or your own range), amount range, member, status, sheet type (Savings, Loans…), bank type (transfer from another bank, BPI transfer, fees…) and sort order. The same filter bar appears on *To review* and *Matched & set aside*, where it also filters by match strength. Each tab then shows how many items match (e.g. *10 of 160*). Filters and typed search work together, and the filters stay set as you move between pages. Click a chip to remove one filter, or *Clear all*. On Search & filter, **Export … to Excel** saves every result of the current search and filters (not just the 500 shown) as a workbook built for admins: *Summary* (totals by bank/sheet, status, month, type and member, plus an admin-check tally), *Results* (one row per line with statement file/page or sheet row, a filterable table whose totals band counts only the visible rows, Money in/out, signed amount and running total columns, and yellow *Admin check* / *Admin comment* columns) and *How to use*. All totals are formulas, so they update when admins filter, edit or add rows. **CSV** gives the same rows without formulas. Files are saved where you choose (Downloads by default) and contain member names and amounts, so treat them as private. **Export to Excel** saves a full report in the workspace folder.
@@ -63,20 +69,22 @@ If BPI can't generate a statement (for example January 2026), go to **Files**. T
 ### Starting over
 
 At the bottom of the **Files** page:
-- **Clear my decisions…** keeps the statements and workbook. It clears your matches, set-asides, notes, bank names and BPI-unavailable dates.
-- **Start over completely…** also removes the statements and workbook from the app, so you can add them again from the beginning.
+- **Clear my decisions…** keeps the statements, the workbook and the coop records. It clears your matches, set-asides, notes, bank names and BPI-unavailable dates.
+- **Start over completely…** also removes the statements, the workbook and the coop records from the app, so you can add them again from the beginning.
 
 Either way, what was there is first saved under `workspace/backups/<date time>/`, and it's listed under **Backups** with a **Restore** button. Restoring saves the current state as a backup too, so you can repeat this as often as you like without losing anything.
 
 ### Your files and decisions
 
-The app keeps its own copies in `workspace/` (statements in `workspace/statements/`) and never changes your originals. Anything you remove or replace is moved to `workspace/old/`, never deleted. Your matches, set-asides, notes, bank names and BPI-unavailable dates are saved in `workspace/recon_state.json`. Keep this file if you move the folder.
+The app keeps its own copies in `workspace/` (statements in `workspace/statements/`) and never changes your originals. Anything you remove or replace is moved to `workspace/old/`, never deleted. The coop records are in `workspace/tugma.db`, and your matches, set-asides, notes, bank names and BPI-unavailable dates in `workspace/recon_state.json`. Keep both if you move the folder.
 
 ### Terminal (optional)
 ```bash
 cd ~/Documents/paluwagan-reconciler
 .venv/bin/paluwagan workspace                # the window
-.venv/bin/paluwagan check workspace          # print the summary only
+.venv/bin/paluwagan check workspace          # print the bank matching summary
+.venv/bin/paluwagan coop workspace           # print the Coop Summary and overdue loans
+.venv/bin/paluwagan import workspace         # import the workbook into the coop records
 .venv/bin/paluwagan export workspace -o report.xlsx
 ```
 
@@ -105,7 +113,7 @@ Names are learned as the app runs. When a bank name matches the same member twic
 Every statement is checked on load. The lines must add up to BPI's printed TOTAL CREDIT and TOTAL DEBIT, and each statement's opening balance must equal the previous one's closing balance. If a PDF is misread, the dashboard shows it.
 
 ## Limits to know
-- Only sheet entries **on dates a statement covers** are checked. The rest are listed as *Not checked* on the Summary page, with the reason: a statement is missing, BPI can't provide it, or it comes after your latest statement.
+- Only sheet entries **on dates a statement covers** are checked. The rest are listed as *Not checked* on the Bank matching overview, with the reason: a statement is missing, BPI can't provide it, or it comes after your latest statement.
 - Most incoming transfers are *ELINK PAYMENT – INTER-BANK FUND TRANSFER* with **no sender name**. These are matched on amount and date only. When many members pay the same round amount (2,000, 5,000) in the same week, which pairs get matched can be arbitrary, but the totals are still right.
 - Cash given directly to an admin never shows in the bank. Use **Set aside** with a reason like "paid cash to Maria" so the entry stops showing as missing.
 - The app only **reads** the workbook and PDFs. It never changes them.

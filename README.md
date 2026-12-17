@@ -81,6 +81,19 @@ When a new statement arrives, or the workbook has been updated, go to **Files** 
 
 If BPI can't generate a statement (for example January 2026), go to **Files**. The missing dates are shown in red with a **BPI can't provide it** button. Confirm the dates and a reason, and it's saved. Those sheet entries then show as *No statement from BPI* and are no longer counted as problems. The list of these periods is on the Files page, and you can remove one at any time. It's stored in `workspace/recon_state.json` under `"unavailable"`.
 
+### Sharing with other officers (no USB needed)
+
+On the **Files** page, **Export a backup…** saves one file (`Tugma backup <date>.tugma`) with everything: the coop records, the matching decisions, the statements and the workbook. It's encrypted with a password you choose (AES-256), so it can be sent by chat or email or kept in the cloud. Send the password separately. If it's lost, the file can't be opened by anyone.
+
+The other officer uses **Import a backup…**. On a computer with no records yet, Tugma sets itself up from the file. Otherwise it **merges**:
+- Each of you can keep working on your own copy. Records made on different computers never clash, because each copy gets its own short code (entries made in the app look like `T5-K7Q`).
+- For every record, Tugma uses the audit log to see which side changed it. If only one did, that change is kept. If **both** changed the same record, you see both versions, with who changed each and why, and you choose.
+- The other copy's audit log entries are added (who, when, why), plus an entry for each choice. The log stays intact.
+- Matching decisions are combined (yours win where both differ), and statements you don't have are added.
+- Your data is backed up first (Files → Backups), so an import can be undone.
+
+Two limits: a person added as a new member on both computers shows up twice (edit or void one), and undoing a matching decision on one computer doesn't undo it on the other.
+
 ### Starting over
 
 At the bottom of the **Files** page:

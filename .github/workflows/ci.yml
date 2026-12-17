@@ -38,7 +38,7 @@ jobs:
         run: |
           python - <<'PY'
           import importlib
-          for m in "bank ledger recon evidence crosscheck coverage db audit records release importer coop store report search_export desktop cli gui.api gui.window".split():
+          for m in "bank ledger recon evidence crosscheck coverage db audit records release sync importer coop store report search_export desktop cli gui.api gui.window".split():
               importlib.import_module("paluwagan." + m)
               print("ok", m)
           PY

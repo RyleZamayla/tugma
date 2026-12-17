@@ -529,3 +529,22 @@ ol.rot li .btn + .btn { margin-left: 2px; }
 .mfoot-left { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--line-2); }
 #btn-new { height: 32px; }
 .tile .v.txt { font-size: 19px; line-height: 1.25; padding-top: 6px; overflow-wrap: anywhere; }
+
+/* ---- one look for every form field (text, number, date, dropdown) */
+input.f, select.f { height: 38px; padding: 0 11px; font: inherit; font-size: 14px; color: var(--ink); line-height: 36px; }
+textarea.f { font: inherit; font-size: 14px; color: var(--ink); }
+input.f::placeholder, textarea.f::placeholder { color: var(--ink-3); }
+input.f[type="date"] { padding-right: 8px; }
+input.f[type="date"]::-webkit-datetime-edit { padding: 0; line-height: 36px; }
+input.f[type="date"]::-webkit-calendar-picker-indicator { opacity: .55; cursor: pointer; }
+select.f {
+  -webkit-appearance: none; appearance: none; padding-right: 34px; cursor: pointer; text-overflow: ellipsis;
+  background: #fff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='%236b7686' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") no-repeat right 11px center;
+}
+select.f:invalid, select.f option[value=""] { color: var(--ink-3); }
+input.f:focus, textarea.f:focus, select.f:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(31,95,139,.14); }
+input.f:disabled, select.f:disabled { background-color: var(--bg, #f4f6f9); color: var(--ink-3); cursor: not-allowed; }
+.pop input.f, .pop select.f { height: 32px; line-height: 30px; font-size: 13px; }
+input.f.inline { height: 26px; line-height: 24px; font-size: 13px; }
+.fbar select.f { height: 32px; line-height: 30px; font-size: 13px; }
+input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); width: 15px; height: 15px; }

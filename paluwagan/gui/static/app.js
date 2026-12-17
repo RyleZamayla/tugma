@@ -164,11 +164,13 @@ PAGES.files = async function () {
     ${f.homeNote ? `<div class="gap missing" style="margin-bottom:18px"><div class="txt"><b>Where your data is kept:</b> ${esc(f.homeNote)}
       <div class="small muted" style="margin-top:4px">${esc(f.folder)}</div></div></div>` : ""}
     <div class="card"><div class="hd"><h2>Share with others</h2>
-      <div class="right btns"><button class="btn" data-act="backupImport">Import a backup…</button>
-        <button class="btn primary" data-act="backupExport">Export a backup…</button></div></div>
+      <div class="right btns"><button class="btn" data-act="backupImport" ${adm()}>Import a backup…</button>
+        <button class="btn primary" data-act="backupExport" ${adm()}>Export a backup…</button></div></div>
       <div class="bd"><p class="lead" style="margin:0">One password-protected file with everything: the coop records, the matching decisions, the statements and the workbook.
         Send it to another officer and they <b>import</b> it into Tugma. Each of you can keep working; importing merges the changes,
         and if you both changed the same record, Tugma shows you both versions and you choose. Your data is backed up before every import.</p></div></div>
+
+    ${peopleCard()}
 
     <div class="card"><div class="hd"><span class="step ${stOk ? "done" : ""}">1</span><h2>BPI bank statements</h2>
       <div class="right"><button class="btn primary" data-act="pickStmts">Add statements…</button></div></div>
@@ -190,7 +192,7 @@ PAGES.files = async function () {
       </div></div>
 
     <div class="card"><div class="hd"><span class="step ${coop.db ? "done" : ""}">3</span><h2>Coop records</h2>
-      <div class="right"><button class="btn ${coop.db ? "" : "primary"}" data-act="importWb" ${f.bookOnDisk ? "" : "disabled"}>${coop.db ? "Import again…" : "Import the workbook…"}</button></div></div>
+      <div class="right"><button class="btn ${coop.db ? "" : "primary"}" data-act="importWb" ${f.bookOnDisk ? adm() : "disabled"}>${coop.db ? "Import again…" : "Import the workbook…"}</button></div></div>
       <div class="bd">${coop.db ? `<div class="target"><div class="grow"><b>Coop records ${esc(coop.year)}</b>
           <div class="small muted">Imported from ${esc(coop.from)} on ${d((coop.at || "").slice(0, 10))}${wb && wb.db ? ` · ${plural(wb.rows, "entry", "entries")} · ${range(wb.first, wb.last)}` : ""}</div></div>
           <span class="pill good">✓ In use</span></div>
@@ -209,6 +211,96 @@ PAGES.files = async function () {
   </div>`;
 };
 
+function peopleCard() {
+  const w = S.who || {};
+  if (!w.db) return "";
+  const me = (w.users || []).find(u => u.name === w.user);
+  const can = isAdmin();
+  const rows = (w.users || []).map(u => `<tr><td><b>${esc(u.name)}</b>${u.name === w.user ? ' <span class="muted small">(you)</span>' : ""}</td>
+      <td>${u.role === "sysadmin" ? `<span class="pill info">${esc(u.roleLabel)}</span>` : esc(u.roleLabel)}</td>
+      <td class="small muted">${u.role === "sysadmin" ? "Password" : u.pin ? "PIN" : "No PIN"}</td>
+      <td class="r nw">${can ? `<button class="btn sm" data-act="userRole" data-id="${u.id}">Change role…</button>
+        ${u.role !== "sysadmin" && u.pin ? `<button class="btn sm" data-act="userClearPin" data-id="${u.id}">Reset PIN…</button>` : ""}` : ""}</td></tr>`).join("");
+  return `<div class="card"><div class="hd"><h2>People using Tugma</h2>
+      <div class="right btns">${me ? `<button class="btn" data-act="myPin">Change my ${secretWord(me.role)}…</button>` : ""}
+        <button class="btn" data-act="userAdd" ${adm()}>Add someone…</button></div></div>
+    <div class="bd"><p class="lead" style="margin:0 0 10px">${w.hasAdmin
+      ? "The System Administrator adds people and sets what they can do. Only they can share or replace the data, change the release rules, void records and release someone on hold."
+      : "Nobody is the System Administrator yet, so everyone can do everything. Make someone the System Administrator to limit who can share or replace the data, change the release rules, void records and release someone on hold."}</p>
+      <table class="t"><thead><tr><th>Name</th><th>Role</th><th>Sign-in</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+      ${adminNote("add people, change roles or reset a PIN")}</div></div>`;
+}
+const ROLE_HELP = { officer: "Officer", admin: "Admin (collects and logs money)", sysadmin: "System Administrator (full access)" };
+function roleSelect(id, sel) {
+  return `<select class="f" id="${id}">${Object.entries(ROLE_HELP).map(([v, l]) => `<option value="${v}" ${v === sel ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+}
+async function userAddForm() {
+  if (!await needUser()) return;
+  modal({
+    title: "Add someone who uses Tugma", ok: "Add",
+    body: `<label class="f">Name</label><input class="f" id="u-name" autocomplete="off">
+      <label class="f">Role</label>${roleSelect("u-role", "officer")}
+      <label class="f" id="u-pin-l">PIN (optional, 4 digits)</label><div id="u-pin-box">${secretInput("u-pin", "officer")}</div>
+      <p class="small muted" style="margin:10px 0 0">A System Administrator signs in with a password. Tell them the password in person, not in the group chat.</p>`,
+    onOk: async () => {
+      await call("add_user", $("#u-name").value.trim(), $("#u-role").value, $("#u-pin").value);
+      toast("Added. It's in the audit log.", "good");
+      await afterChange();
+    },
+  });
+  $("#u-role").addEventListener("change", () => {
+    const r = $("#u-role").value;
+    $("#u-pin-l").textContent = r === "sysadmin" ? "Password (8 or more characters)" : "PIN (optional, 4 digits)";
+    $("#u-pin-box").innerHTML = secretInput("u-pin", r);
+  });
+}
+async function userRoleForm(id) {
+  if (!await needUser()) return;
+  const u = S.who.users.find(x => x.id === id);
+  modal({
+    title: `Change what ${esc(u.name)} can do`, ok: "Change role",
+    body: `<label class="f">Role</label>${roleSelect("u-role", u.role)}
+      <div id="u-pw" class="hidden"><label class="f">Their password <span class="muted">(8 or more characters)</span></label>${secretInput("u-pin", "sysadmin")}</div>
+      ${reasonField("Why?")}`,
+    onOk: async () => {
+      await call("user_role", id, $("#u-role").value, $("#f-reason").value, ($("#u-pin") || {}).value || "");
+      toast("Role changed. It's in the audit log.", "good");
+      await afterChange();
+    },
+  });
+  const pw = () => $("#u-pw").classList.toggle("hidden", !($("#u-role").value === "sysadmin" && u.role !== "sysadmin"));
+  $("#u-role").addEventListener("change", pw); pw();
+}
+async function userClearPinForm(id) {
+  if (!await needUser()) return;
+  const u = S.who.users.find(x => x.id === id);
+  modal({
+    title: `Reset ${esc(u.name)}'s PIN?`, ok: "Reset PIN", danger: true,
+    body: `<p style="margin:0 0 10px">They can sign in without a PIN and then set a new one.</p>${reasonField("Why?")}`,
+    onOk: async () => {
+      await call("clear_pin", id, $("#f-reason").value);
+      toast("PIN reset. It's in the audit log.", "good");
+      await afterChange();
+    },
+  });
+}
+async function myPinForm() {
+  if (!await needUser()) return;
+  const me = S.who.users.find(x => x.name === S.who.user), w = secretWord(me.role);
+  modal({
+    title: `Change my ${w}`, ok: `Change ${w}`,
+    body: `${me.pin ? `<label class="f">Current ${w}</label>${secretInput("p-old", me.role, " ")}` : ""}
+      <label class="f">New ${w} ${me.role === "sysadmin" ? '<span class="muted">(8 or more characters)</span>' : '<span class="muted">(4 digits; leave empty for none)</span>'}</label>${secretInput("p-new", me.role)}
+      <label class="f">Type it again</label>${secretInput("p-new2", me.role, " ")}`,
+    onOk: async () => {
+      if ($("#p-new").value !== $("#p-new2").value) { toast(`The two ${w}s don't match.`, "bad"); return false; }
+      await call("change_pin", ($("#p-old") || {}).value || "", $("#p-new").value);
+      toast(`Your ${w} is changed.`, "good");
+      await afterChange();
+    },
+  });
+}
+
 function startOverHtml(bk) {
   const rows = bk.length ? bk.map(b => {
     const [day, time] = b.name.split(" ");
@@ -218,14 +310,15 @@ function startOverHtml(bk) {
       plural(b.decisions, "decision")].filter(Boolean).join(" · ");
     return `<tr><td><b>${d(day)}</b> <span class="muted">${time ? time.slice(0, 2) + ":" + time.slice(2, 4) + ":" + time.slice(4, 6) : ""}</span>
         ${label ? `<div class="small muted">${esc(label)}</div>` : ""}</td><td class="small">${what}</td>
-      <td class="r"><button class="btn sm" data-act="restore" data-name="${esc(b.name)}">Restore</button></td></tr>`;
+      <td class="r"><button class="btn sm" data-act="restore" data-name="${esc(b.name)}" ${adm()}>Restore</button></td></tr>`;
   }).join("") : `<tr><td colspan="3" class="muted">No backups yet. One is made every time you start over.</td></tr>`;
   return `<div class="card"><div class="hd"><h2>Start over</h2></div><div class="bd">
     <p class="lead">Begin again whenever you like. Nothing is deleted: what's here now is saved as a backup first, and you can restore it below.</p>
     <div class="btns">
-      <button class="btn" data-act="startOver" data-files="0">Clear my decisions…</button>
-      <button class="btn danger" data-act="startOver" data-files="1">Start over completely…</button>
+      <button class="btn" data-act="startOver" data-files="0" ${adm()}>Clear my decisions…</button>
+      <button class="btn danger" data-act="startOver" data-files="1" ${adm()}>Start over completely…</button>
     </div>
+    ${adminNote("start over or restore a backup")}
     <h3 style="font-size:14px;margin:20px 0 6px">Backups</h3>
     <table class="t"><thead><tr><th style="width:240px">When</th><th>What's in it</th><th></th></tr></thead><tbody>${rows}</tbody></table>
   </div></div>`;
@@ -547,6 +640,7 @@ function activeFilters() {
 const hasFilters = () => activeFilters().length > 0;
 
 const IC = {
+  lock: '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>',
   cal: '<rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M3.5 10h17M8 3v4M16 3v4"/>',
   peso: '<path d="M7 20V4h6a4.5 4.5 0 0 1 0 9H7M4 8h16M4 11h16"/>',
   user: '<circle cx="12" cy="8" r="3.6"/><path d="M5 20a7 7 0 0 1 14 0"/>',
@@ -809,7 +903,7 @@ function noDbHtml(what) {
     <b>No coop records yet.</b><p class="small muted" style="max-width:520px;margin:8px auto 0">${what}
       Import the Paluwagan workbook once: members, savings, loans and every Trans entry are copied into the app.
       The workbook isn't changed, and you can import again until the numbers are right.</p>
-    <div style="margin-top:14px">${wb ? `<button class="btn primary" data-act="importWb">Import ${esc(wb)}…</button>`
+    <div style="margin-top:14px">${wb ? `<button class="btn primary" data-act="importWb" ${adm()}>Import ${esc(wb)}…</button>`
       : `<button class="btn primary" data-act="goFiles">Add the workbook on the Files page</button>`}</div></div></div></div>`;
 }
 
@@ -985,7 +1079,7 @@ async function openLoan(id) {
       <h3 style="font-size:14px;margin:18px 0 6px">History</h3>${histHtml(x.history)}
     </div>
     <div class="df"><div class="btns" style="justify-content:flex-end">
-      <button class="btn danger" data-act="voidLoan">Void…</button><button class="btn" data-act="editLoan">Edit…</button>
+      <button class="btn danger" data-act="voidLoan" ${adm()}>Void…</button><button class="btn" data-act="editLoan">Edit…</button>
       ${x.memberId ? `<button class="btn" data-act="goMemberId" data-id="${x.memberId}">Borrower's page</button>` : ""}
       ${x.status !== "paid" ? `<button class="btn primary" data-act="payLoan" data-id="${x.id}">Record payment</button>` : `<button class="btn primary" data-act="closeDrawer">Close</button>`}</div></div></div>`);
   S.loan = x;
@@ -1072,7 +1166,7 @@ async function reconMembersPage() {
       <td class="r">${m.open ? `<span class="pill warn">${m.open} · ${peso(m.openAmount)}</span>` : `<span class="pill good">✓</span>`}</td></tr>`).join("");
   content().innerHTML = `<div class="page">${memTabs()}
     <div class="gap after" style="margin-bottom:14px"><div class="txt">Import the workbook into the coop records to see shares, savings, loans and payouts here.</div>
-      <button class="btn sm" data-act="importWb">Import…</button></div>
+      <button class="btn sm" data-act="importWb" ${adm()}>Import…</button></div>
     <div class="split"><div class="card"><div class="scroll"><table class="t"><thead><tr><th>Member</th><th class="r">Found</th><th class="r">Not in bank</th></tr></thead>
       <tbody>${rows}</tbody></table></div></div>
     <div class="card" id="member-detail"><div class="loading">Loading…</div></div></div></div>`;
@@ -1151,12 +1245,26 @@ async function importFlow() {
 }
 
 // ------------------------------------------------------------------ who is using the app
+// System Administrator: only they can manage people, share or replace the data, change the release rules,
+// void records and release someone on hold. While nobody is one, everyone can (the server checks too).
+const ADMIN_TIP = "Only the System Administrator can do this";
+const isAdmin = () => !S.who || !S.who.hasAdmin || !!S.who.admin;
+const adm = () => isAdmin() ? "" : `disabled title="${ADMIN_TIP}"`;
+const adminNote = what => isAdmin() ? "" : `<p class="small muted lock">${ic("lock")} Only the System Administrator can ${what}.</p>`;
+const secretWord = role => role === "sysadmin" ? "password" : "PIN";
+function secretInput(id, role, ph = "") {
+  return role === "sysadmin"
+    ? `<input class="f" id="${id}" type="password" autocomplete="off" placeholder="${ph || "8 or more characters"}" style="max-width:260px">`
+    : `<input class="f" id="${id}" type="password" inputmode="numeric" maxlength="4" autocomplete="off" placeholder="${ph}" style="max-width:120px">`;
+}
 function updateWho() {
   const b = $("#btn-who"), nb = $("#btn-new");
   const w = S.who || {};
   b.classList.toggle("hidden", !w.db);
   nb.classList.toggle("hidden", !w.db);
+  const me = (w.users || []).find(u => u.name === w.user);
   b.innerHTML = ic("user") + `<span>${w.user ? esc(w.user) + ' <span class="muted">· switch</span>' : "Choose who you are"}</span>`;
+  b.title = me ? `${me.name} · ${me.roleLabel}` : "";
 }
 async function loadWho() {
   try { S.who = await call("who"); } catch (e) { S.who = { db: false }; }
@@ -1169,30 +1277,42 @@ async function whoGate(why = "") {
   modal({
     title: "Who's using Tugma?", ok: "Continue", cancel: "Just look around",
     body: `<p style="margin:0 0 10px">${why ? esc(why) + " " : ""}Every change is saved with your name, the date and time, and the reason, in the audit log.</p>
-      <div class="people">${w.users.map(u => `<label class="person"><input type="radio" name="who" value="${u.id}" data-pin="${u.pin ? 1 : 0}"
-        ${u.name === (w.user || w.last) ? "checked" : ""}><span><b>${esc(u.name)}</b><span class="muted small"> · ${esc(u.role)}${u.pin ? " · PIN" : ""}</span></span></label>`).join("")
+      <div class="people">${w.users.map(u => `<label class="person"><input type="radio" name="who" value="${u.id}" data-pin="${u.pin ? 1 : 0}" data-role="${esc(u.role)}"
+        ${u.name === (w.user || w.last) ? "checked" : ""}><span><b>${esc(u.name)}</b><span class="muted small"> · ${esc(u.roleLabel)}${u.pin && u.role !== "sysadmin" ? " · PIN" : ""}</span></span></label>`).join("")
         || '<p class="muted small">Nobody is on the list yet. Add yourself below.</p>'}</div>
-      <div id="pin-row" class="hidden"><label class="f">PIN</label><input class="f" id="who-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" style="max-width:120px"></div>
-      <details ${w.users.length ? "" : "open"} style="margin-top:12px"><summary class="lnk">Not on the list? Add yourself</summary>
+      <div id="pin-row" class="hidden"><label class="f" id="who-pin-l">PIN</label><div id="who-pin-box"></div></div>
+      ${w.hasAdmin ? `<p class="small muted" style="margin:12px 0 0">Not on the list? Ask the System Administrator to add you.</p>`
+      : `<details ${w.users.length ? "" : "open"} style="margin-top:12px"><summary class="lnk">Not on the list? Add yourself</summary>
         <label class="f">Your name</label><input class="f" id="new-name" autocomplete="off">
         <label class="f">Role</label><select class="f" id="new-role"><option value="officer">Officer</option><option value="admin">Admin (collects and logs money)</option></select>
-        <label class="f">PIN (optional, 4 digits)</label><input class="f" id="new-pin" type="password" inputmode="numeric" maxlength="4" autocomplete="off" style="max-width:120px">
-      </details>`,
+        <label class="f">PIN (optional, 4 digits)</label>${secretInput("new-pin", "officer")}
+      </details>`}`,
     onOk: async () => {
-      const name = $("#new-name").value.trim();
+      const name = ($("#new-name") || {}).value ? $("#new-name").value.trim() : "";
       if (name) {
         await call("add_user", name, $("#new-role").value, $("#new-pin").value.trim());
       } else {
         const r = document.querySelector("input[name=who]:checked");
         if (!r) { toast("Choose your name, or add yourself.", "bad"); return false; }
-        await call("sign_in", Number(r.value), $("#who-pin").value.trim());
+        await call("sign_in", Number(r.value), r.dataset.role === "sysadmin" ? ($("#who-pin") || {}).value || "" : (($("#who-pin") || {}).value || "").trim());
       }
       await loadWho();
       toast(`Hi ${S.who.user}. Your changes are logged under your name.`, "good");
       if (S.page) go(S.page);
     },
   });
-  const pinShow = () => { const r = document.querySelector("input[name=who]:checked"); $("#pin-row").classList.toggle("hidden", !(r && r.dataset.pin === "1")); };
+  const pinShow = () => {
+    const r = document.querySelector("input[name=who]:checked"), on = !!(r && r.dataset.pin === "1");
+    $("#pin-row").classList.toggle("hidden", !on);
+    if (!on) return;
+    const role = r.dataset.role;
+    if ($("#who-pin-box").dataset.role !== role) {
+      $("#who-pin-box").dataset.role = role;
+      $("#who-pin-box").innerHTML = secretInput("who-pin", role, role === "sysadmin" ? " " : "");
+      $("#who-pin-l").textContent = role === "sysadmin" ? "Password" : "PIN";
+    }
+    $("#who-pin").focus();
+  };
   document.querySelectorAll("input[name=who]").forEach(r => r.addEventListener("change", pinShow));
   pinShow();
 }
@@ -1474,7 +1594,7 @@ async function openEntry(id) {
       <h3 style="font-size:14px;margin:18px 0 6px">History</h3>${histHtml(x.history)}
     </div>
     <div class="df"><div class="btns" style="justify-content:flex-end">
-      ${x.voided ? "" : `<button class="btn danger" data-act="voidEntry">Void…</button>
+      ${x.voided ? "" : `<button class="btn danger" data-act="voidEntry" ${adm()}>Void…</button>
         ${x.type.toLowerCase() === "loans" && x.loanId ? `<button class="btn" data-act="openLoan" data-id="${x.loanId}">Edit on the loan</button>` : `<button class="btn" data-act="editEntry">Edit…</button>`}`}
       <button class="btn primary" data-act="closeDrawer">Close</button></div></div></div>`);
   $("#shade").addEventListener("click", closeDrawer);
@@ -1704,11 +1824,12 @@ function relHolds(r) {
 }
 function relRules(r) {
   const st = r.settings;
-  const modeSeg = k => `<div class="seg">${Object.entries(r.modes).map(([v, l]) => `<button class="${st[k] === v ? "on" : ""}" data-act="relMode" data-k="${k}" data-v="${v}">${l}</button>`).join("")}</div>`;
-  const tog = (k, l, dsc) => `<label class="rule"><input type="checkbox" data-act="relToggle" data-k="${k}" ${st[k] === "1" ? "checked" : ""}><span><b>${l}</b><span class="small muted">${dsc}</span></span></label>`;
+  const modeSeg = k => `<div class="seg">${Object.entries(r.modes).map(([v, l]) => `<button class="${st[k] === v ? "on" : ""}" data-act="relMode" data-k="${k}" data-v="${v}" ${adm()}>${l}</button>`).join("")}</div>`;
+  const tog = (k, l, dsc) => `<label class="rule"><input type="checkbox" data-act="relToggle" data-k="${k}" ${st[k] === "1" ? "checked" : ""} ${adm()}><span><b>${l}</b><span class="small muted">${dsc}</span></span></label>`;
   const rotIds = new Set(r.rotation.map(x => x.id));
   return `<div class="two">
     <div class="card"><div class="hd"><h2>Who goes first</h2></div><div class="bd">
+      ${adminNote("change the order, the rotation or the hold rules")}
       <div class="rulerow"><div><b>Loan requests</b><div class="small muted">money going out during the year</div></div>${modeSeg("order_loans")}</div>
       <div class="rulerow"><div><b>Year-end payout</b><div class="small muted">each member's final amount</div></div>${modeSeg("order_payout")}</div>
       <ul class="help-list small" style="margin:12px 0 0">
@@ -1717,18 +1838,18 @@ function relRules(r) {
         <li><b>Fixed rotation</b>: the turn list on the right. Anyone not on it goes after, first come first served.</li></ul></div></div>
     <div class="card"><div class="hd"><h2>Fixed rotation</h2><span class="muted small">${plural(r.rotation.length, "person", "people")}</span></div><div class="bd">
       ${r.rotation.length ? `<ol class="rot">${r.rotation.map((x, i) => `<li><span class="num muted">${i + 1}</span><b>${esc(x.name)}</b>
-        <span class="grow"></span><button class="btn sm icon" data-act="rotMove" data-i="${i}" data-dir="-1" ${i ? "" : "disabled"}>↑</button><button class="btn sm icon" data-act="rotMove" data-i="${i}" data-dir="1" ${i < r.rotation.length - 1 ? "" : "disabled"}>↓</button>
-        <button class="btn sm icon" data-act="rotRemove" data-i="${i}" title="Take off the rotation">✕</button></li>`).join("")}</ol>`
+        <span class="grow"></span><button class="btn sm icon" data-act="rotMove" data-i="${i}" data-dir="-1" ${i ? adm() : "disabled"}>↑</button><button class="btn sm icon" data-act="rotMove" data-i="${i}" data-dir="1" ${i < r.rotation.length - 1 ? adm() : "disabled"}>↓</button>
+        <button class="btn sm icon" data-act="rotRemove" data-i="${i}" ${isAdmin() ? 'title="Take off the rotation"' : adm()}>✕</button></li>`).join("")}</ol>`
         : '<p class="small muted" style="margin:0 0 10px">No rotation yet. Add people in the order they take their turn.</p>'}
-      <div class="fbar" style="margin-top:10px"><select class="f" id="rot-add" style="max-width:260px"><option value="">Add someone…</option>
+      <div class="fbar" style="margin-top:10px"><select class="f" id="rot-add" style="max-width:260px" ${adm()}><option value="">Add someone…</option>
         ${r.members.filter(m => !rotIds.has(m.id)).sort((a, b) => a.name.localeCompare(b.name)).map(m => `<option value="${m.id}">${esc(m.name)}${m.kind === "member" ? "" : " (non-member)"}</option>`).join("")}</select>
-        <button class="btn sm" data-act="rotAdd">Add to the end</button></div></div></div></div>
+        <button class="btn sm" data-act="rotAdd" ${adm()}>Add to the end</button></div></div></div></div>
     <div class="card"><div class="hd"><h2>Hold back automatically when someone has…</h2></div><div class="bd rules">
       ${tog("hold_overdue", "An overdue loan", "Any loan of theirs is behind on its monthly payments.")}
       ${tog("hold_savings", "Missing savings", "A member with a month this year (up to last month) that has no savings credited.")}
       ${tog("hold_bank", "A payment not in the bank", "A savings or loan payment they made, logged in the last " +
-        `<input class="f num inline" id="bank-days" value="${esc(st.hold_bank_days)}" inputmode="numeric"> days, that isn't on the BPI statements.`)}
-      <p class="small muted" style="margin:10px 0 0">Officers can still release someone on hold, but must say why. That and every change here go in the audit log.</p></div></div>`;
+        `<input class="f num inline" id="bank-days" value="${esc(st.hold_bank_days)}" inputmode="numeric" ${adm()}> days, that isn't on the BPI statements.`)}
+      <p class="small muted" style="margin:10px 0 0">${S.who && S.who.hasAdmin ? "The System Administrator" : "Officers"} can still release someone on hold, but must say why. That and every change here go in the audit log.</p></div></div>`;
 }
 
 // ------------------------------------------------------------------ release forms
@@ -1772,6 +1893,8 @@ async function requestForm(x = null) {
   if (sel) sel.addEventListener("change", () => $("#q-newrow").classList.toggle("hidden", sel.value !== "new"));
 }
 function holdBox(x) {
+  if (x.holds.length && !isAdmin()) return `<div class="gap missing" style="margin:0 0 10px"><div class="txt"><b>${esc(x.name)} is on hold</b>${holdPills(x.holds, true)}
+    <p class="small" style="margin:8px 0 0">${ic("lock")} Only the System Administrator can release someone on hold.</p></div></div>`;
   return x.holds.length ? `<div class="gap missing" style="margin:0 0 10px"><div class="txt"><b>${esc(x.name)} is on hold</b>${holdPills(x.holds, true)}</div></div>
     <label class="f">Release anyway? Say why <span class="muted">(required – goes in the audit log)</span></label>
     <input class="f" id="r-override" placeholder="e.g. approved by all officers at the 15 Dec meeting" autocomplete="off">` : "";
@@ -2540,6 +2663,10 @@ const ACTS = {
   copyFp: async el => { await call("copy_text", `Tugma audit log fingerprint ${el.dataset.fp} (${new Date().toLocaleString()})`); toast("Fingerprint copied."); },
   goAudit: () => go("audit"),
   backupExport: () => backupExportForm(),
+  userAdd: () => userAddForm(),
+  userRole: el => userRoleForm(Number(el.dataset.id)),
+  userClearPin: el => userClearPinForm(Number(el.dataset.id)),
+  myPin: () => myPinForm(),
   backupImport: () => backupImportFlow(),
   // shared toolbar
   tpop: el => { S.pop = S.pop === el.dataset.v ? null : el.dataset.v; go(S.page); },

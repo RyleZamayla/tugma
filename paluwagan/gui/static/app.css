@@ -596,3 +596,10 @@ select.f.combo-src { display: none !important; }
 .combo-foot { padding: 6px 12px; font-size: 12px; color: var(--ink-3); border-top: 1px solid var(--line-2); background: #fafbfc; }
 .pop .tsel-q { margin-bottom: 6px; }
 .popt.hidden { display: none; }
+
+/* ---- System Administrator only */
+.lock { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; }
+.lock .i, .gap .i { flex: none; }
+button[disabled][title] { cursor: not-allowed; }
+.seg button[disabled] { opacity: .55; cursor: not-allowed; }
+.seg button.on[disabled] { opacity: .8; }

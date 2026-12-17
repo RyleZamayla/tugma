@@ -1601,15 +1601,22 @@ document.addEventListener("input", e => {
 // ------------------------------------------------------------------ release page
 const REL_TABS = [["requests", "Loan requests"], ["payout", "Year-end payout"], ["holds", "On hold"], ["rules", "Order & rules"]];
 const HOLD_PILL = { overdue: "bad", savings: "warn", bank: "warn", manual: "holder" };
+// one pill per kind of hold, with a count: "Overdue loan (2)"; the details are in the tooltip (or listed in full)
 function holdPills(hs, full = false) {
-  return hs.map(h => full
-    ? `<div class="hold"><span class="pill ${HOLD_PILL[h.kind]}">${esc(h.label)}</span> <span class="small">${esc(h.text)}</span></div>`
-    : `<span class="pill ${HOLD_PILL[h.kind]}" title="${esc(h.text)}">${esc(h.label)}</span>`).join(full ? "" : " ");
+  const groups = [];
+  for (const h of hs) {
+    const g = groups.find(x => x.kind === h.kind && x.label === h.label);
+    if (g) g.items.push(h); else groups.push({ kind: h.kind, label: h.label, items: [h] });
+  }
+  const pill = g => `<span class="pill ${HOLD_PILL[g.kind]}" title="${esc(g.items.map(h => h.text).join("\n"))}">${esc(g.label)}${g.items.length > 1 ? ` (${g.items.length})` : ""}</span>`;
+  if (!full) return `<span class="pills">${groups.map(pill).join("")}</span>`;
+  return groups.map(g => `<div class="hold">${pill(g)}${g.items.length === 1 ? ` <span class="small">${esc(g.items[0].text)}</span>`
+    : `<ul class="hold-items small">${g.items.map(h => `<li>${esc(h.text)}</li>`).join("")}</ul>`}</div>`).join("");
 }
 function queueStatus(x) {
   if (x.status === "released") return '<span class="pill good">Released</span>';
   if (x.status === "cancelled") return '<span class="pill">Cancelled</span>';
-  if (x.holds.length) return `<div class="nw">${holdPills(x.holds)}</div>`;
+  if (x.holds.length) return holdPills(x.holds);
   return x.nextUp ? '<span class="pill good">Next up</span>' : '<span class="pill info">Waiting</span>';
 }
 PAGES.release = async function () {

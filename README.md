@@ -10,11 +10,16 @@ On the **Files** page, **Import the workbook** copies the **Trans**, **Savings**
 
 Share per head is worked out from the members' shares and the members marked as officers, not from typed-in numbers, so it can differ from the sheet's. The import report says by how much. After the import, record everything in the app. Once anything has been changed in the app, importing again is locked, so the workbook can't overwrite it.
 
+### Releasing money: queue and holds
+
+The **Release** page decides who is paid next. Someone is **held back** automatically while they have an overdue loan, a month of missing savings this year, or a recent payment that isn't on the BPI statements (each of these can be turned off), or when an officer puts them on hold with a reason. People on hold keep their place but are skipped. An officer can still release someone on hold, but must say why, and that goes in the audit log. Every change of order, hold and rule is logged too.
+
 ### Recording, correcting and the audit log
 
 - When the app opens, **choose who you are** (a 4-digit PIN is optional). Every change is saved with your name.
 - **+ New** (top right) records a savings deposit, a loan payment, a new loan, other money in or out, or a new member. Linked records move together: a savings deposit also credits the member's month, a payment goes on its loan, and a new loan also records the money going out.
 - Open any entry, loan or member to **Edit** it (you must say why) or **Void** it. Nothing is deleted: a voided record stops counting but stays visible with the reason.
+- **+ New → Loan request** puts someone in the loan queue on the **Release** page; the money only goes out when an officer releases it.
 - The **Audit log** lists every change: who, when, what (old → new) and why. Each change is chained to the one before it, so editing `tugma.db` outside the app is flagged on the Audit log and the Coop summary. Note the log's **fingerprint** now and then (or share it in the group chat): even a log rebuilt from scratch wouldn't match it.
 
 ## Setup (once)
@@ -59,6 +64,7 @@ The window has a sidebar with these pages:
 |---|---|
 | **Coop summary** | Coop savings, loan profit, the officer incentive, share per head, expected vs logged cash on hand, loans that are overdue, a bank check, and each member's payout if the coop year closed today. |
 | **Loans** | Every loan: principal, 5% a month interest, term (months, paid monthly), total, paid, balance and status (*paid*, *active* or *overdue* with how many months behind). Open a loan for its schedule, payments and whether the bank shows the release and each payment. Also lists money released with no loan. |
+| **Release** | Who gets money first, and who is held back. *Loan requests*: the queue of people waiting for a loan, released one by one. *Year-end payout*: each member's final amount, paid out in order. *On hold*: everyone held back, and why. *Order & rules*: choose first come first served, officers set the order, or a fixed rotation (separately for loans and the payout), and which automatic holds apply. |
 | **Entries** | Every peso in and out, imported or entered in the app. Filter, open, edit or void, with each entry's history. |
 | **Audit log** | Every change to the records, with who made it, when and why, and whether the log is intact. |
 | **Members** | Each member's shares, savings by month (credited vs logged), loans, profit share and final, with their entries. Non-member borrowers are listed too. The **Bank names** tab says which member is behind each name BPI shows on transfers (e.g. *FROM: JUAN D DELA CRUZ*), so more payments match on their own. |

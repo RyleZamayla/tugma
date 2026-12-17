@@ -95,9 +95,16 @@ class Workspace:
             db.close()
 
     def db(self) -> CoopDB:
-        """Open the coop database (the caller closes it)."""
+        """Open the coop database (the caller closes it). An older one is backed up, then upgraded."""
         self.folder.mkdir(parents=True, exist_ok=True)
-        return CoopDB(self.db_path)
+        db = CoopDB(self.db_path)
+        if db.needs_upgrade() and not db.is_empty():
+            db.close()
+            d = self._backup_dir("before upgrading the coop records")
+            shutil.copy2(self.db_path, d / DB_FILE)
+            db = CoopDB(self.db_path)
+            db.upgrade()
+        return db
 
     def uses_db(self) -> bool:
         """True once the workbook has been imported (and no workbook was forced on the command line)."""
@@ -141,9 +148,24 @@ class Workspace:
         from .importer import read_workbook
         return read_workbook(Path(workbook) if workbook else self.workbook_path(), self.sheet)
 
-    def import_workbook(self, workbook: str | Path | None = None) -> tuple[Path, Path | None]:
-        """Import the workbook into tugma.db. An existing database is moved into backups/ first."""
+    def app_changes(self) -> int:
+        if not self.has_db():
+            return 0
+        db = self.db()
+        try:
+            return db.app_changes()
+        finally:
+            db.close()
+
+    def import_workbook(self, workbook: str | Path | None = None, user: str = "Tugma",
+                        discard_changes: bool = False) -> tuple[Path, Path | None]:
+        """Import the workbook into tugma.db. An existing database is moved into backups/ first.
+        Refused once changes were made in the app, unless discard_changes (they stay in the backup)."""
         from .importer import apply
+        n = self.app_changes()
+        if n and not discard_changes:
+            raise PermissionError(f"{n} change(s) were made in the app since the import. Importing again would "
+                                  "replace them, so it's locked.")
         plan = self.import_preview(workbook)
         moved: list[Path] = []
 
@@ -151,7 +173,7 @@ class Workspace:
             d = self._backup_dir("before importing again")
             shutil.move(str(p), d / p.name)
             moved.append(d)
-        dbp = apply(plan, self.folder, backup)
+        dbp = apply(plan, self.folder, backup, user)
         self.result = None
         return dbp, moved[0] if moved else None
 

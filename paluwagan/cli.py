@@ -134,6 +134,11 @@ def cmd_export(a) -> int:
 
 def cmd_import(a) -> int:
     ws = _ws(a)
+    n = ws.app_changes()
+    if n:
+        print(f"Importing again is locked: {n} change(s) were made in Tugma since the import, and importing\n"
+              "would replace them. Do it from the Files page in the window if you really mean to.")
+        return 1
     plan = ws.import_preview(a.workbook)
     print(f"Importing {plan.workbook} (coop year {plan.year})\n")
     for c in plan.report:
@@ -149,6 +154,33 @@ def cmd_import(a) -> int:
     dbp, moved = ws.import_workbook(a.workbook)
     print(f"Imported into {dbp}" + (f" (previous database in backups/{moved.name})" if moved else ""))
     return 0
+
+
+def cmd_audit(a) -> int:
+    """Check the audit log is intact and every record matches its last logged version."""
+    from . import audit
+    ws = _ws(a)
+    if not ws.has_db():
+        print("No coop records yet. Run 'paluwagan import' first.")
+        return 1
+    db = ws.db()
+    try:
+        v = audit.verify(db.con)
+        last = db.con.execute("SELECT at, user, action, entity, entity_id FROM audit ORDER BY id DESC LIMIT 1").fetchone()
+    finally:
+        db.close()
+    print(f"Audit log: {v['entries']} changes, fingerprint {v['fingerprint']}")
+    if last:
+        print(f"Last change: {last[0]} by {last[1]} ({last[2]} {last[3]} {last[4]})".rstrip())
+    if v["ok"]:
+        print("OK: the log is intact and every record matches its last logged version.")
+        return 0
+    if v["broken"]:
+        print(f"BROKEN: the log was changed from entry {v['broken'].get('id')} onwards.")
+    for k, label in (("changed", "differ from the log"), ("unknown", "have no log entry"), ("missing", "disappeared")):
+        if v[k]:
+            print(f"BROKEN: {len(v[k])} record(s) {label}: {', '.join(v[k][:10])}{' …' if len(v[k]) > 10 else ''}")
+    return 2
 
 
 def cmd_coop(a) -> int:
@@ -191,7 +223,7 @@ def main(argv=None) -> int:
     if sys.stdout is None or sys.stderr is None:      # windowed (.exe / pythonw): no console
         _log_to((app_home() if is_packaged() else Path.cwd()) / "paluwagan.log")
     cmd = "window"
-    if argv and argv[0] in ("check", "coop", "import", "export", "window"):
+    if argv and argv[0] in ("check", "coop", "import", "export", "audit", "window"):
         cmd = argv.pop(0)
     ap = argparse.ArgumentParser(prog="paluwagan", description="Tugma: the coop's records, checked against BPI statements.")
     ap.add_argument("folder", nargs="?", default=None,
@@ -216,6 +248,8 @@ def main(argv=None) -> int:
         return cmd_coop(a)
     if cmd == "import":
         return cmd_import(a)
+    if cmd == "audit":
+        return cmd_audit(a)
     from .gui.window import run_window
     run_window(_ws(a), debug=a.debug)
     return 0

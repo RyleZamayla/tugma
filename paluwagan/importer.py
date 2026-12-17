@@ -23,7 +23,8 @@ from typing import Callable
 import openpyxl
 
 from .crosscheck import Loan, SavingsRow, _tok, load_loans, load_savings, loans_check
-from .db import DB_FILE, CoopDB, dec, iso, money
+from . import audit
+from .db import DB_FILE, CoopDB, dec, iso, money, seed_users
 from .ledger import LedgerEntry, load_ledger
 
 ZERO = Decimal("0")
@@ -304,7 +305,7 @@ def read_workbook(path: str | Path, sheet: str = "Trans") -> Plan:
 
 
 # ---------------------------------------------------------------- write
-def apply(plan: Plan, folder: str | Path, backup: Callable[[Path], None] | None = None) -> Path:
+def apply(plan: Plan, folder: str | Path, backup: Callable[[Path], None] | None = None, user: str = "Tugma") -> Path:
     """Write the plan to <folder>/tugma.db. An existing database is handed to backup() (moved away) first."""
     folder = Path(folder)
     dbp = folder / DB_FILE
@@ -333,8 +334,8 @@ def apply(plan: Plan, folder: str | Path, backup: Callable[[Path], None] | None 
             for name, months in plan.savings.items():
                 for mo, amt in months.items():
                     if amt:
-                        db.con.execute("INSERT INTO savings(member_id, year, month, amount) VALUES(?,?,?,?)",
-                                       (ids[name], plan.year, mo, money(amt)))
+                        db.con.execute("INSERT INTO savings_credits(member_id, year, month, amount, source)"
+                                       " VALUES(?,?,?,?, 'import')", (ids[name], plan.year, mo, money(amt)))
             for p in plan.loans:
                 ln = p.loan
                 cur = db.con.execute(
@@ -358,7 +359,9 @@ def apply(plan: Plan, folder: str | Path, backup: Callable[[Path], None] | None 
             db.set_meta("officer_rate", str(OFFICER_RATE))
             db.set_meta("sheet_summary", {"totals": plan.sheet["totals"], "divisor": plan.sheet["divisor"]})
             db.set_meta("import_report", [c.__dict__ for c in plan.report])
-            db.log("import", f"{plan.workbook}: " + ", ".join(f"{k} {v}" for k, v in plan.counts().items()))
+            seed_users(db.con, user)
+            audit.baseline(db.con, user, "import", f"Imported from {plan.workbook}: "
+                           + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in plan.counts().items()))
     finally:
         db.close()
     tmp.replace(dbp)

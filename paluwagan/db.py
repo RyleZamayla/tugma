@@ -1,8 +1,9 @@
 """The coop's own records: one SQLite file in the workspace (tugma.db).
 
 The app is the record now; the Paluwagan workbook is only imported from. Money is
-stored as exact decimal text, never as floats. Nothing is ever deleted: a change keeps
-the old version in `history`, and an entry that was wrong is voided, not removed.
+stored as exact decimal text, never as floats. Nothing is ever deleted: every change is
+written to the hash-chained `audit` log (see audit.py) with the row before and after,
+and an entry that was wrong is voided, not removed. All writes go through records.py.
 
 Ids:
     transactions  'R<row>' for rows imported from the Trans sheet (so earlier matching
@@ -19,7 +20,7 @@ from decimal import Decimal
 from pathlib import Path
 
 DB_FILE = "tugma.db"
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 ZERO = Decimal("0")
 
 SCHEMA = """
@@ -53,12 +54,40 @@ CREATE TABLE IF NOT EXISTS transactions (
     voided      TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS savings (
-    member_id  INTEGER NOT NULL REFERENCES members(id),
-    year       INTEGER NOT NULL,
-    month      INTEGER NOT NULL CHECK (month BETWEEN 0 AND 12),   -- 0 = initial
-    amount     TEXT NOT NULL,
-    PRIMARY KEY (member_id, year, month)
+-- one row per credit; a member's month is the sum of its credits (0 = initial)
+CREATE TABLE IF NOT EXISTS savings_credits (
+    id              INTEGER PRIMARY KEY,
+    member_id       INTEGER NOT NULL REFERENCES members(id),
+    year            INTEGER NOT NULL,
+    month           INTEGER NOT NULL CHECK (month BETWEEN 0 AND 12),
+    amount          TEXT NOT NULL,
+    transaction_id  TEXT REFERENCES transactions(id),   -- the deposit it came from (app entries)
+    source          TEXT NOT NULL DEFAULT 'app',         -- import / app / adjust
+    note            TEXT NOT NULL DEFAULT '',
+    voided          TEXT NOT NULL DEFAULT ''
+);
+
+-- the people who use the app (for the audit log); pin is a salted hash or ''
+CREATE TABLE IF NOT EXISTS users (
+    id      INTEGER PRIMARY KEY,
+    name    TEXT NOT NULL UNIQUE,
+    role    TEXT NOT NULL DEFAULT 'officer',
+    pin     TEXT NOT NULL DEFAULT '',
+    active  INTEGER NOT NULL DEFAULT 1
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id         INTEGER PRIMARY KEY,
+    at         TEXT NOT NULL,
+    user       TEXT NOT NULL,
+    action     TEXT NOT NULL,
+    entity     TEXT NOT NULL,
+    entity_id  TEXT NOT NULL DEFAULT '',
+    reason     TEXT NOT NULL DEFAULT '',
+    before     TEXT NOT NULL DEFAULT '',
+    after      TEXT NOT NULL DEFAULT '',
+    prev       TEXT NOT NULL,
+    hash       TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS loans (
@@ -90,12 +119,6 @@ CREATE TABLE IF NOT EXISTS loan_payments (
     voided          TEXT NOT NULL DEFAULT ''
 );
 
-CREATE TABLE IF NOT EXISTS history (
-    id      INTEGER PRIMARY KEY,
-    at      TEXT NOT NULL,
-    action  TEXT NOT NULL,
-    detail  TEXT NOT NULL DEFAULT ''
-);
 """
 
 
@@ -115,6 +138,22 @@ def iso(d) -> str | None:
 
 def day(s) -> date | None:
     return date.fromisoformat(s) if s else None
+
+
+def seed_users(con: sqlite3.Connection, by: str = "Tugma") -> None:
+    """Offer the officers and the admins named on entries as the people who can use the app."""
+    from . import audit
+    names = [r[0] for r in con.execute("SELECT name FROM members WHERE officer = 1")]
+    names += [r[0] for r in con.execute("SELECT DISTINCT admin FROM transactions WHERE admin != ''")]
+    have = {r[0].lower() for r in con.execute("SELECT name FROM users")}
+    for n in names:
+        n = n.strip()
+        if n and n.lower() not in have:
+            role = "admin" if con.execute("SELECT 1 FROM transactions WHERE admin = ? LIMIT 1", (n,)).fetchone() else "officer"
+            cur = con.execute("INSERT INTO users(name, role) VALUES(?, ?)", (n, role))
+            audit.append(con, by, "add", "users", cur.lastrowid, "suggested from the imported records", None,
+                         audit.row_dict(con, "users", cur.lastrowid))
+            have.add(n.lower())
 
 
 @dataclass
@@ -160,10 +199,39 @@ class CoopDB:
         self.con = sqlite3.connect(self.path)
         self.con.row_factory = sqlite3.Row
         self.con.execute("PRAGMA foreign_keys = ON")
+        fresh = not self.con.execute("SELECT 1 FROM sqlite_master WHERE name = 'meta'").fetchone()
         self.con.executescript(SCHEMA)
-        if self.meta("schema_version") is None:
+        if fresh:
             self.set_meta("schema_version", str(SCHEMA_VERSION))
             self.con.commit()
+
+    def version(self) -> int:
+        return int(self.meta("schema_version", "1"))
+
+    def needs_upgrade(self) -> bool:
+        return self.version() < SCHEMA_VERSION
+
+    def upgrade(self) -> None:
+        """v1 (v1.1 import) -> v2: savings grid -> savings_credits, users, and a baseline in the audit log.
+        The caller backs the file up first."""
+        from . import audit
+        if not self.needs_upgrade():
+            return
+        with self.con:
+            old = self.con.execute("SELECT name FROM sqlite_master WHERE name = 'savings'").fetchone()
+            if old:
+                self.con.execute("INSERT INTO savings_credits(member_id, year, month, amount, source)"
+                                 " SELECT member_id, year, month, amount, 'import' FROM savings")
+                self.con.execute("DROP TABLE savings")
+            hist = [dict(r) for r in self.con.execute("SELECT * FROM history ORDER BY id")] \
+                if self.con.execute("SELECT name FROM sqlite_master WHERE name = 'history'").fetchone() else []
+            if hist:
+                self.con.execute("DROP TABLE history")
+            seed_users(self.con)
+            audit.baseline(self.con, "Tugma", "upgrade",
+                           "Upgraded to keep an audit log. Earlier history: "
+                           + "; ".join(f"{h['at']} {h['action']} {h['detail']}" for h in hist))
+            self.set_meta("schema_version", str(SCHEMA_VERSION))
 
     @classmethod
     def open_in(cls, folder: str | Path) -> "CoopDB":
@@ -185,9 +253,6 @@ class CoopDB:
         v = self.meta(key)
         return json.loads(v) if v is not None else default
 
-    def log(self, action: str, detail: str = "") -> None:
-        self.con.execute("INSERT INTO history(at, action, detail) VALUES(?, ?, ?)",
-                         (datetime.now().isoformat(timespec="seconds"), action, detail))
 
     # ---- reading
     def is_empty(self) -> bool:
@@ -212,11 +277,19 @@ class CoopDB:
                 for r in self.con.execute("SELECT * FROM loan_payments WHERE voided = '' ORDER BY loan_id, seq")]
 
     def savings(self) -> dict[int, dict[tuple[int, int], Decimal]]:
-        """member id -> {(year, month): amount}"""
+        """member id -> {(year, month): total credited}"""
         out: dict[int, dict[tuple[int, int], Decimal]] = {}
-        for r in self.con.execute("SELECT * FROM savings"):
-            out.setdefault(r["member_id"], {})[(r["year"], r["month"])] = dec(r["amount"])
+        for r in self.con.execute("SELECT member_id, year, month, amount FROM savings_credits WHERE voided = ''"):
+            m = out.setdefault(r["member_id"], {})
+            m[(r["year"], r["month"])] = m.get((r["year"], r["month"]), ZERO) + dec(r["amount"])
         return out
+
+    def users(self) -> list[sqlite3.Row]:
+        return self.con.execute("SELECT * FROM users WHERE active = 1 ORDER BY name COLLATE NOCASE").fetchall()
+
+    def app_changes(self) -> int:
+        """How many changes were made in the app (not import/upgrade/people) – re-import is locked while > 0."""
+        return self.con.execute("SELECT COUNT(*) FROM audit WHERE entity NOT IN ('records', 'users')").fetchone()[0]
 
     def transactions(self) -> list[sqlite3.Row]:
         return self.con.execute(
